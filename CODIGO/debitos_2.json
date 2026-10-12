@@ -8,7 +8,7 @@
             "pa": "08/2026",
             "debitos": [
                 {
-                     "origem": 0,
+                    "origem": 0,
                     "documento": 55,
                     "chave": "15874293376512894621148837597124991846823675",
                     "emissao": "2026-08-10T14:30:00Z",
@@ -20,10 +20,10 @@
                         "inexigivel": 0,
                         "suspenso": 0,
                         "extinto": 30,
-                        "saldoDevedor": 50
+                        "saldoDevedor": 50 
                     }
                 }
             ]
         }
     ]
-}
+ }

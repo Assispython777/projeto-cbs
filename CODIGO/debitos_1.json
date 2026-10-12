@@ -2,7 +2,7 @@
     "tiqueteSolicitacao": "tiquete-0001",
     "ni": "11444777",
     "niConsumidor": "11444777000161",
-    "geradoEm": "2026-08-25-20T10:00:00Z",
+    "geradoEm": "2026-08-25T20:00:00Z",
     "apuracao": [
         {
             "pa": "08/2026",
@@ -22,7 +22,6 @@
                         "extinto": 0,
                         "saldoDevedor": 80
                     }
-                    
 
                 },
                 {
