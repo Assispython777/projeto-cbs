@@ -1,0 +1,16 @@
+﻿# Segredos e ambiente
+.env
+.env.*
+!.env.example
+
+# Dados fiscais e estado local
+CODIGO/json_api/
+CODIGO/*.json
+tiquete_cbs.json
+
+# Ambiente e IDE
+__pycache__/
+*.py[cod]
+.vscode/
+.venv/
+venv/
