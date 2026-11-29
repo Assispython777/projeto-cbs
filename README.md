@@ -60,12 +60,73 @@ A API é a base. A mesma nota é identificada por chave + data de emissão.
 
 Campo opcional ausente vale zero. Saldo que não fecha gera um alerta. A fórmula usada é provisória: apurado - extinto - suspenso - inexigivel.
 
-## Uso com a API real
+## Teste no Piloto da CBS (Receita Federal)
 
-- Credenciais e endereços vão somente no `.env`. Pegue os endereços na documentação ou no portal oficial.
-- Cada nova solicitação gasta cota. Confirme apenas quando for realmente pedir.
-- Antes, apague ou separe os arquivos de teste em `CODIGO\json_api` e `CODIGO\notas_contabilidade`, e apague o `tiquete_cbs.json`. O programa junta tudo o que encontra.
-- Nunca envie ao Git o `.env`, credenciais ou notas reais.
+Ainda não testado pelo projeto. Siga na ordem.
+
+**1. Antes de começar**
+
+- A empresa confirma a autorização do teste por escrito (um e-mail serve).
+- A empresa está no Piloto: https://piloto-cbs.tributos.gov.br/
+- Quem vai executar tem procuração digital e permissão para gerar a credencial da API.
+- A credencial (Client ID e Client Secret) foi gerada.
+
+**2. Baixar uma cópia nova do projeto**
+
+Não reaproveite a pasta do teste com o servidor falso: o programa junta tudo o que encontra.
+
+    mkdir piloto-cbs
+    cd piloto-cbs
+    git clone https://github.com/Assispython777/projeto-cbs.git
+    cd projeto-cbs
+    Copy-Item .env.example .env
+    New-Item -ItemType Directory -Force CODIGO\notas_contabilidade
+
+**3. Editar o `.env`**
+
+    notepad .env
+
+Altere somente estas linhas:
+
+    CBS_BASE_URL=https://api.receitafederal.gov.br/apuracao-cbs-prr
+    CBS_TOKEN_URL=https://api.receitafederal.gov.br/token
+    CBS_CLIENT_ID=client_id_da_empresa
+    CBS_CLIENT_SECRET=client_secret_da_empresa
+    CBS_CNPJ_BASE=8_primeiros_digitos_do_CNPJ
+
+- **Não coloque `/v2` no final de `CBS_BASE_URL`.** O programa já acrescenta.
+- **Confirme os dois endereços no portal oficial antes de rodar.** O do Piloto não foi confirmado em fonte oficial.
+- Não ligue o servidor falso.
+
+**4. Colocar as notas**
+
+Salve em `CODIGO\notas_contabilidade` os arquivos `.json` correspondentes aos documentos de teste da empresa, no mesmo formato de `exemplos\notas_exemplo.json`. Não copie o arquivo de exemplo.
+
+**5. Solicitar os débitos**
+
+    python CODIGO\api_cbs.py
+
+Digite `s` somente se for realmente solicitar. Cada nova solicitação gasta cota (limite de 4 por credencial e por API).
+
+**6. Se o processamento demorar**
+
+Pode levar até 240 minutos. O programa para após 30 consultas, com a mensagem `Limite de 30 consultas atingido`. Espere um pouco e rode o mesmo comando: ele retoma o tíquete salvo, sem nova solicitação. Não apague o `tiquete_cbs.json`.
+
+**7. Conciliar**
+
+Depois de aparecer `[4/4] Arquivo JSON baixado`:
+
+    python CODIGO\ler_debito.py
+
+O retorno pode vir vazio se não houver documentos de teste processados.
+
+**8. Se der erro**
+
+- Não repita a solicitação automaticamente. Após `ERRO` ou `EXPIRADA`, uma nova execução pede outra solicitação.
+- Anote o comando, a mensagem completa (Traceback), o horário e a versão do Python.
+- Antes de enviar o relato, apague credenciais, tokens, CNPJ e dados de notas.
+
+**Nunca envie ao Git** o `.env`, credenciais ou notas reais.
 
 ## Fora do escopo atual
 
