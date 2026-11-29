@@ -4,8 +4,10 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 import json
+import os
 from pathlib import Path
 from typing import Any, Literal
+
 
 CAMPOS_CBS_OBRIGATORIOS: tuple[str, ...] = ("apurado", "saldoDevedor")
 CAMPOS_CBS_OPCIONAIS: tuple[str, ...] = (
@@ -17,13 +19,35 @@ CAMPOS_CBS_OPCIONAIS: tuple[str, ...] = (
 )
 TODOS_CAMPOS_CBS: tuple[str, ...] = CAMPOS_CBS_OBRIGATORIOS + CAMPOS_CBS_OPCIONAIS
 
+
+def localizar_raiz_projeto() -> Path:
+    raiz_candidata = Path(__file__).resolve().parent.parent
+    if (raiz_candidata / ".env").exists() or (raiz_candidata / ".gitignore").exists():
+        return raiz_candidata
+    return Path.cwd()
+
+
+def carregar_env(caminho: Path | None = None) -> None:
+    """Carrega variáveis do .env (suportando UTF-8 com ou sem BOM)."""
+    alvo = caminho or (localizar_raiz_projeto() / ".env")
+    if not alvo.exists():
+        return
+    for linha in alvo.read_text(encoding="utf-8-sig").splitlines():
+        linha_limpa = linha.strip()
+        if not linha_limpa or linha_limpa.startswith("#") or "=" not in linha_limpa:
+            continue
+        chave, valor = linha_limpa.split("=", 1)
+        os.environ.setdefault(chave.strip(), valor.strip().strip('"').strip("'"))
+
+
 class Severidade(str, Enum):
     AVISO = "aviso"
     ERRO = "erro"
 
+
 @dataclass(frozen=True)
 class Ocorrencia:
-    origem: str                  # Ex: "API 1 (debitos_1.json)", "NOTA 1 (notas_1.json)"
+    origem: str                  # Ex: "API 1 (debitos_cbs_...json)", "NOTA 1 (notas_...json)"
     severidade: Severidade
     tipo: str                    # Ex: "chave_invalida", "codificacao_invalida", "saldo_inconsistente"
     identificador: str | None    # Chave|emissão quando houver
@@ -86,6 +110,7 @@ class ResultadoConciliacao:
     somente_api: list[tuple[str, str]] = field(default_factory=list)
     somente_contabilidade: list[tuple[str, str]] = field(default_factory=list)
 
+
 def validar_chave(
     chave: Any,
     origem: str,
@@ -142,6 +167,7 @@ def _parse_gerado_em(valor: Any, origem: str) -> tuple[datetime, Ocorrencia | No
             detalhe=f"Formato inválido em 'geradoEm': '{valor}'. Usando prioridade mínima.",
         )
 
+
 def _normalizar_valor_cbs(valor: Any) -> Decimal | None:
     """
     Converte valores numéricos do bloco 'cbs' para Decimal.
@@ -170,6 +196,7 @@ def _normalizar_valor_cbs(valor: Any) -> Decimal | None:
         except InvalidOperation:
             return None
     return None
+
 
 def _campo_obrigatorio_ausente(cbs: dict[str, Any], campo: str) -> bool:
     """Verifica se um campo obrigatório está ausente, nulo ou vazio."""
@@ -285,6 +312,51 @@ def resolver_e_filtrar_ni(
 
     return ni_referencia, api_filtrados, notas_filtradas, ocorrencias, descartados
 
+def listar_arquivos_json_pasta(
+    pasta: Path,
+    prefixo_rotulo: str,
+    origem_sistema: str,
+    severidade_vazio: Severidade = Severidade.ERRO,
+) -> tuple[list[tuple[str, Path]], list[Ocorrencia]]:
+    """Descobre todos os arquivos .json de um diretório em ordem determinística."""
+    if not pasta.exists() or not pasta.is_dir():
+        return [], [
+            Ocorrencia(
+                origem=origem_sistema,
+                severidade=severidade_vazio,
+                tipo="diretorio_nao_encontrado",
+                identificador=None,
+                detalhe=f"Diretório não encontrado: '{pasta}'.",
+            )
+        ]
+
+    arquivos_json = sorted(
+        (
+            item
+            for item in pasta.iterdir()
+            if item.is_file() and item.suffix.lower() == ".json"
+        ),
+        key=lambda p: p.name.lower(),
+    )
+
+    if not arquivos_json:
+        return [], [
+            Ocorrencia(
+                origem=origem_sistema,
+                severidade=severidade_vazio,
+                tipo="diretorio_sem_json",
+                identificador=None,
+                detalhe=f"Nenhum arquivo .json encontrado em '{pasta}'.",
+            )
+        ]
+
+    rotulados = [
+        (f"{prefixo_rotulo} {indice}", caminho)
+        for indice, caminho in enumerate(arquivos_json, start=1)
+    ]
+    return rotulados, []
+
+
 def ler_arquivo_json(
     caminho: Path,
     origem: str,
@@ -294,8 +366,6 @@ def ler_arquivo_json(
     ocorrencias: list[Ocorrencia] = []
 
     try:
-        # utf-8-sig remove automaticamente o BOM (EF BB BF) do Windows/PowerShell 5
-        # e ainda dispara UnicodeDecodeError caso o arquivo esteja em Latin-1/Windows-1252.
         with caminho.open(encoding="utf-8-sig") as f:
             dados = json.load(f)
     except FileNotFoundError:
@@ -624,6 +694,7 @@ def validar_formula_saldo(
 
     return ocorrencias, saldos_inconsistentes
 
+
 def _diagnosticar_elegibilidade_cbs(debito: dict[str, Any], lado: str) -> list[str]:
     """
     Portão de elegibilidade: verifica se o bloco 'cbs' de um lado possui estrutura
@@ -676,6 +747,7 @@ def _comparar_bloco_cbs(
 
     return diferencas
 
+
 def _montar_alerta_saldo(
     identificador: tuple[str, str],
     inconsistentes_api: set[tuple[str, str]],
@@ -692,6 +764,7 @@ def _montar_alerta_saldo(
     if erro_contab:
         return "Contabilidade"
     return None
+
 
 def conciliar_debitos(
     base_api: dict[tuple[str, str], dict[str, Any]],
@@ -794,7 +867,6 @@ def exibir_relatorio(
     print(f"RELATÓRIO DE CONCILIAÇÃO CBS | NI EMPRESA (API): {ni_empresa or 'NÃO IDENTIFICADO'}")
     print(separador)
 
-    # Aviso imediato no topo quando há arquivos descartados (evita falsa leitura de ausências)
     if arquivos_descartados:
         print(
             f"[!] ATENÇÃO: RESULTADO INCOMPLETO — {len(arquivos_descartados)} arquivo(s) "
@@ -899,20 +971,34 @@ def exibir_relatorio(
             print(f"  [{oc.severidade.value.upper()}] {oc.origem} | {oc.tipo}{id_str}: {oc.detalhe}")
     print(separador)
 
+
 def main() -> None:
-    caminhos_api = [
-        ("API 1", Path("CODIGO/debitos_1.json")),
-        ("API 2", Path("CODIGO/debitos_2.json")),
-    ]
-    caminhos_notas = [
-        ("NOTA 1", Path("CODIGO/notas_contabilidade_1.json")),
-        ("NOTA 2", Path("CODIGO/notas_contabilidade_2.json")),
-    ]
+    raiz = localizar_raiz_projeto()
+    carregar_env(raiz / ".env")
+
+    pasta_api = raiz / os.getenv("CBS_PASTA_SAIDA", "CODIGO/json_api")
+    pasta_notas = raiz / os.getenv("CBS_PASTA_NOTAS", "CODIGO/notas_contabilidade")
 
     todas_ocorrencias: list[Ocorrencia] = []
     arquivos_descartados: list[ArquivoDescartado] = []
     arquivos_api_brutos: list[ArquivoDados] = []
     arquivos_notas_brutos: list[ArquivoDados] = []
+
+    caminhos_api, oc_pasta_api = listar_arquivos_json_pasta(
+        pasta=pasta_api,
+        prefixo_rotulo="API",
+        origem_sistema="SISTEMA (PASTA API)",
+        severidade_vazio=Severidade.ERRO,
+    )
+    todas_ocorrencias.extend(oc_pasta_api)
+
+    caminhos_notas, oc_pasta_notas = listar_arquivos_json_pasta(
+        pasta=pasta_notas,
+        prefixo_rotulo="NOTA",
+        origem_sistema="SISTEMA (PASTA NOTAS)",
+        severidade_vazio=Severidade.AVISO,
+    )
+    todas_ocorrencias.extend(oc_pasta_notas)
 
     for rotulo, caminho in caminhos_api:
         origem = f"{rotulo} ({caminho.name})"
@@ -996,6 +1082,7 @@ def main() -> None:
         resultado=resultado,
         ocorrencias=todas_ocorrencias,
     )
+
 
 if __name__ == "__main__":
     main()
