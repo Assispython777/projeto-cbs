@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -43,6 +44,14 @@ class ErroProcessamentoCBS(ErroApiCBS):
     """Solicitação encerrada com situação ERRO ou EXPIRADA na Receita Federal."""
 
 
+class ErroTiqueteInvalidoCBS(ErroApiCBS):
+    """Tíquete informado não existe ou não é mais reconhecido pela API (HTTP 404)."""
+
+
+class SolicitacaoCanceladaPeloUsuarioCBS(ErroApiCBS):
+    """Nova solicitação POST cancelada pelo usuário antes do consumo da cota diária."""
+
+
 @dataclass(frozen=True)
 class TokenAcesso:
     access_token: str
@@ -74,6 +83,8 @@ class EstadoTiquete:
 class RepositorioTiquete:
     """Persiste o tíquete em disco para evitar gasto duplicado da cota diária."""
 
+    SITUACOES_TERMINAIS: tuple[str, ...] = ("BAIXADO", "ERRO", "EXPIRADA", "INVALIDO")
+
     def __init__(self, caminho: Path) -> None:
         self.caminho = caminho
 
@@ -88,10 +99,9 @@ class RepositorioTiquete:
         if not isinstance(dados, dict):
             return None
 
-        # Só reaproveita se pertencer ao mesmo CNPJ e ainda não tiver concluído o download
         if dados.get("cnpj_base") != cnpj_base:
             return None
-        if dados.get("situacao") in ("BAIXADO", "ERRO", "EXPIRADA"):
+        if str(dados.get("situacao", "")).upper() in self.SITUACOES_TERMINAIS:
             return None
 
         tiquete = dados.get("tiquete_solicitacao")
@@ -256,6 +266,12 @@ class ClienteApiCBS:
                     raise ErroAutenticacaoCBS(
                         f"Acesso não autorizado (HTTP 401) em {url}: {detalhe}"
                     ) from exc
+                if exc.code == 404 and (
+                    caminho.startswith("/v2/situacao/") or caminho.startswith("/v2/download/")
+                ):
+                    raise ErroTiqueteInvalidoCBS(
+                        f"Tíquete inexistente na API (HTTP 404) em {url}: {detalhe}"
+                    ) from exc
                 raise ErroApiCBS(
                     f"Erro HTTP {exc.code} em {metodo} {url}: {detalhe}"
                 ) from exc
@@ -325,7 +341,6 @@ class ClienteApiCBS:
         except URLError as exc:
             raise ErroApiCBS(f"Falha de rede ao baixar urlAssinada: {exc.reason}") from exc
 
-        # Valida se o conteúdo baixado é um JSON íntegro antes de salvar em definitivo
         try:
             json.loads(conteudo_bytes.decode("utf-8-sig"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -339,14 +354,35 @@ class ClienteApiCBS:
         return destino
 
 
+def _confirmar_consumo_cota_post(cnpj_base: str) -> bool:
+    """Solicita confirmação explícita antes de disparar um novo POST que gasta cota diária."""
+    print(
+        f"\n[AVISO DE COTA] Esta operação enviará um novo POST (/v2/debitos/{cnpj_base}) e "
+        "gastará 1 das 4 solicitações diárias permitidas pela Receita Federal."
+    )
+    try:
+        resposta = input("Deseja confirmar e gastar 1 solicitação agora? [s/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return resposta in ("s", "sim")
+
+
 def executar_fluxo_extracao(
     cliente: ClienteApiCBS,
     cnpj_base: str,
     repo_tiquete: RepositorioTiquete,
     pasta_saida: Path,
     max_tentativas_polling: int = 30,
+    auto_confirmar: bool = False,
 ) -> Path:
-    """Orquestra o fluxo completo reaproveitando tíquete salvo em disco quando existir."""
+    """
+    Orquestra o fluxo completo:
+    1. Autentica e obtém Bearer token.
+    2. Retoma tíquete ativo existente (sem gastar cota) OU pede confirmação antes de novo POST.
+    3. Faz polling respeitando tEASegundos até CONCLUIDA (ou marca INVALIDO em HTTP 404).
+    4. Obtém urlAssinada e baixa o arquivo JSON sem Bearer token.
+    """
     token = cliente.obter_token()
     print(f"[1/4] Token autenticado      : {token.token_type} {token.mascarado()}")
 
@@ -354,9 +390,13 @@ def executar_fluxo_extracao(
     if estado is not None:
         print(
             f"[2/4] Tíquete retomado       : {estado.tiquete_solicitacao} "
-            f"(situação anterior: {estado.situacao})"
+            f"(situação anterior: {estado.situacao} — sem gasto de cota)"
         )
     else:
+        if not auto_confirmar and not _confirmar_consumo_cota_post(cnpj_base):
+            raise SolicitacaoCanceladaPeloUsuarioCBS(
+                "Solicitação cancelada pelo usuário. Nenhuma requisição POST foi enviada e a cota foi preservada."
+            )
         estado = cliente.solicitar_debitos(cnpj_base)
         repo_tiquete.salvar(estado)
         print(
@@ -364,34 +404,44 @@ def executar_fluxo_extracao(
             f"(salvo em {repo_tiquete.caminho.name})"
         )
 
-    for tentativa in range(1, max_tentativas_polling + 1):
-        resp_sit = cliente.consultar_situacao(estado.tiquete_solicitacao)
-        situacao = str(resp_sit.get("situacao", "")).upper()
-        estado.situacao = situacao
-        repo_tiquete.salvar(estado)
+    try:
+        for tentativa in range(1, max_tentativas_polling + 1):
+            resp_sit = cliente.consultar_situacao(estado.tiquete_solicitacao)
+            situacao = str(resp_sit.get("situacao", "")).upper()
+            estado.situacao = situacao
+            repo_tiquete.salvar(estado)
 
-        print(f"[3/4] Polling #{tentativa:02d}           : situação = {situacao}")
+            print(f"[3/4] Polling #{tentativa:02d}           : situação = {situacao}")
 
-        if situacao == "CONCLUIDA":
-            break
+            if situacao == "CONCLUIDA":
+                break
 
-        if situacao in ("ERRO", "EXPIRADA"):
-            cod = resp_sit.get("codigoErro", "DESCONHECIDO")
-            msg = resp_sit.get("mensagemErro", "Sem detalhes.")
-            raise ErroProcessamentoCBS(
-                f"Solicitação encerrada com {situacao} ({cod}): {msg}"
+            if situacao in ("ERRO", "EXPIRADA"):
+                cod = resp_sit.get("codigoErro", "DESCONHECIDO")
+                msg = resp_sit.get("mensagemErro", "Sem detalhes.")
+                raise ErroProcessamentoCBS(
+                    f"Solicitação encerrada com {situacao} ({cod}): {msg}"
+                )
+
+            espera = resp_sit.get("tEASegundos", estado.tea_segundos)
+            segundos = max(1, int(espera)) if isinstance(espera, (int, float)) else estado.tea_segundos
+            time.sleep(segundos)
+        else:
+            raise ErroApiCBS(
+                f"Limite de {max_tentativas_polling} consultas atingido; "
+                f"tíquete '{estado.tiquete_solicitacao}' continua salvo para retomada posterior."
             )
 
-        espera = resp_sit.get("tEASegundos", estado.tea_segundos)
-        segundos = max(1, int(espera)) if isinstance(espera, (int, float)) else estado.tea_segundos
-        time.sleep(segundos)
-    else:
-        raise ErroApiCBS(
-            f"Limite de {max_tentativas_polling} consultas atingido; "
-            f"tíquete '{estado.tiquete_solicitacao}' continua salvo para retomada posterior."
+        url_assinada = cliente.obter_url_download(estado.tiquete_solicitacao)
+    except ErroTiqueteInvalidoCBS:
+        estado.situacao = "INVALIDO"
+        repo_tiquete.salvar(estado)
+        print(
+            f"[!] Tíquete '{estado.tiquete_solicitacao}' marcado como INVALIDO em "
+            f"{repo_tiquete.caminho.name}. Nenhuma nova solicitação POST foi enviada."
         )
+        raise
 
-    url_assinada = cliente.obter_url_download(estado.tiquete_solicitacao)
     arquivo_salvo = cliente.baixar_arquivo_assinado(url_assinada, pasta_saida)
 
     estado.situacao = "BAIXADO"
@@ -410,12 +460,16 @@ def main() -> None:
     repo_tiquete = RepositorioTiquete(raiz / "tiquete_cbs.json")
 
     print(f"Iniciando extração CBS | Base: {cliente.base_url} | CNPJ Base: {cnpj_base}")
-    executar_fluxo_extracao(
-        cliente=cliente,
-        cnpj_base=cnpj_base,
-        repo_tiquete=repo_tiquete,
-        pasta_saida=pasta_saida,
-    )
+    try:
+        executar_fluxo_extracao(
+            cliente=cliente,
+            cnpj_base=cnpj_base,
+            repo_tiquete=repo_tiquete,
+            pasta_saida=pasta_saida,
+        )
+    except SolicitacaoCanceladaPeloUsuarioCBS as exc:
+        print(f"[CANCELADO] {exc}")
+        sys.exit(0)
 
 
 if __name__ == "__main__":

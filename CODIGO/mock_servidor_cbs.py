@@ -34,22 +34,20 @@ def carregar_env(caminho: Path | None = None) -> None:
         os.environ.setdefault(chave.strip(), valor.strip().strip('"').strip("'"))
 
 
-# Estado em memória do servidor mock (protegido por Lock para ThreadingHTTPServer)
 _LOCK = Lock()
 _TOKENS_ATIVOS: set[str] = set()
 _SOLICITACOES: dict[str, dict[str, object]] = {}
 
 
 def _gerar_payload_debitos_mock(cnpj_base: str) -> dict[str, object]:
-    """Gera um retorno realista da API da CBS compatível com ler_debito.py."""
-    ni_completo = f"{cnpj_base.ljust(8, '0')}000199"
+    """Gera retorno compatível com o contrato oficial CBS V2 (ni 8 dígitos e pa MM/AAAA)."""
     agora_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
-        "ni": ni_completo,
+        "ni": cnpj_base,
         "geradoEm": agora_iso,
         "apuracao": [
             {
-                "pa": "2026-10",
+                "pa": "10/2026",
                 "debitos": [
                     {
                         "chave": "35261012345678000199550010000001011000001015",
@@ -248,7 +246,7 @@ class MockCBSHandler(BaseHTTPRequestHandler):
             }
 
         self._enviar_json(
-            202,
+            201,
             {
                 "tiqueteSolicitacao": tiquete,
                 "situacao": "PENDENTE",
@@ -349,7 +347,6 @@ class MockCBSHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_storage_assinado(self, arquivo_id: str) -> None:
-        # Regra oficial RFB: URL assinada NÃO aceita cabeçalho Authorization Bearer
         if "Authorization" in self.headers:
             self._enviar_json(
                 400,
@@ -387,12 +384,6 @@ def main() -> None:
     porta = 8000
     servidor = ThreadingHTTPServer((host, porta), MockCBSHandler)
     print(f"Servidor Mock CBS ativo em http://{host}:{porta}")
-    print("Rotas disponíveis:")
-    print("  POST /token")
-    print("  POST /v2/debitos/{cnpj_base}")
-    print("  GET  /v2/situacao/{tiqueteSolicitacao}")
-    print("  GET  /v2/download/{tiqueteSolicitacao}")
-    print("  GET  /storage/{arquivo} (URL assinada sem Bearer)")
     print("Pressione Ctrl+C para encerrar.\n")
     try:
         servidor.serve_forever()

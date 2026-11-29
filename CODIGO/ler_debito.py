@@ -111,6 +111,16 @@ class ResultadoConciliacao:
     somente_contabilidade: list[tuple[str, str]] = field(default_factory=list)
 
 
+def _extrair_ni_base(ni: str | None) -> str | None:
+    """Extrai os 8 primeiros dígitos (raiz do CNPJ) para comparação entre API e Contabilidade."""
+    if not ni or not ni.strip():
+        return None
+    digitos = "".join(ch for ch in ni if ch.isdigit())
+    if len(digitos) >= 8:
+        return digitos[:8]
+    return None
+
+
 def validar_chave(
     chave: Any,
     origem: str,
@@ -221,12 +231,16 @@ def resolver_e_filtrar_ni(
     list[ArquivoDescartado],
 ]:
     """
-    Define o NI de referência EXCLUSIVAMENTE a partir dos arquivos da API e
-    descarta qualquer arquivo (API ou Notas) cujo NI divirja dessa referência.
+    Define o NI base de referência (8 primeiros dígitos) EXCLUSIVAMENTE a partir
+    dos arquivos da API e descarta qualquer arquivo cujo NI base divirja.
     """
     ocorrencias: list[Ocorrencia] = []
     descartados: list[ArquivoDescartado] = []
-    candidatos_ni_api = [arq.ni for arq in arquivos_api if arq.ni]
+    candidatos_ni_api = [
+        base
+        for arq in arquivos_api
+        if (base := _extrair_ni_base(arq.ni)) is not None
+    ]
 
     if not candidatos_ni_api:
         ocorrencias.append(
@@ -235,7 +249,7 @@ def resolver_e_filtrar_ni(
                 severidade=Severidade.ERRO,
                 tipo="ni_ausente_api",
                 identificador=None,
-                detalhe="Nenhum arquivo da API informou um 'ni' válido para definir a referência.",
+                detalhe="Nenhum arquivo da API informou um 'ni' válido (mínimo 8 dígitos) para referência.",
             )
         )
         for arq in arquivos_api:
@@ -244,7 +258,7 @@ def resolver_e_filtrar_ni(
                     origem=arq.origem,
                     categoria="API",
                     tipo="ni_ausente_api",
-                    motivo="Arquivo sem 'ni' válido para estabelecer referência.",
+                    motivo="Arquivo sem 'ni' válido de 8 dígitos para estabelecer referência.",
                 )
             )
         return None, [], [], ocorrencias, descartados
@@ -253,8 +267,12 @@ def resolver_e_filtrar_ni(
 
     api_filtrados: list[ArquivoDados] = []
     for arq in arquivos_api:
-        if arq.ni != ni_referencia:
-            motivo = f"NI divergente na API: esperado '{ni_referencia}', encontrado '{arq.ni}'."
+        ni_base_arq = _extrair_ni_base(arq.ni)
+        if ni_base_arq != ni_referencia:
+            motivo = (
+                f"NI base divergente na API: esperado '{ni_referencia}', "
+                f"encontrado '{ni_base_arq}' (NI bruto: '{arq.ni}')."
+            )
             ocorrencias.append(
                 Ocorrencia(
                     origem=arq.origem,
@@ -288,8 +306,14 @@ def resolver_e_filtrar_ni(
                 )
             )
             notas_filtradas.append(arq_nota)
-        elif arq_nota.ni != ni_referencia:
-            motivo = f"NI divergente na nota: esperado '{ni_referencia}', encontrado '{arq_nota.ni}'."
+            continue
+
+        ni_base_nota = _extrair_ni_base(arq_nota.ni)
+        if ni_base_nota != ni_referencia:
+            motivo = (
+                f"NI base divergente na nota: esperado '{ni_referencia}', "
+                f"encontrado '{ni_base_nota}' (NI bruto: '{arq_nota.ni}')."
+            )
             ocorrencias.append(
                 Ocorrencia(
                     origem=arq_nota.origem,
@@ -311,6 +335,7 @@ def resolver_e_filtrar_ni(
             notas_filtradas.append(arq_nota)
 
     return ni_referencia, api_filtrados, notas_filtradas, ocorrencias, descartados
+
 
 def listar_arquivos_json_pasta(
     pasta: Path,
@@ -553,6 +578,7 @@ def ler_arquivo_json(
         gerado_em=gerado_em,
         debitos=debitos_arquivo,
     ), ocorrencias
+
 
 def consolidar_base_api(
     arquivos_api: list[ArquivoDados],
@@ -832,6 +858,17 @@ def conciliar_debitos(
 
     return resultado
 
+
+def _formatar_valor_campo(valor_bruto: Any) -> str:
+    """Formata valores numéricos sem exibir Decimal('...') na saída."""
+    valor_dec = _normalizar_valor_cbs(valor_bruto)
+    if valor_dec is not None:
+        if valor_dec == valor_dec.quantize(Decimal("0.01")):
+            return f"{valor_dec:.2f}"
+        return str(valor_dec)
+    return repr(valor_bruto)
+
+
 def _formatar_resumo_nota(nota: dict[str, Any]) -> str:
     """Formata uma nota de débito de forma legível sem despejar dicionário cru."""
     cbs = nota.get("cbs")
@@ -839,7 +876,7 @@ def _formatar_resumo_nota(nota: dict[str, Any]) -> str:
         return f"Origem={nota.get('_origem')} | PA={nota.get('pa') or 'N/A'} | CBS=<ausente/inválido>"
 
     campos_str = ", ".join(
-        f"{campo}={_normalizar_valor_cbs(cbs.get(campo)) if _normalizar_valor_cbs(cbs.get(campo)) is not None else cbs.get(campo)!r}"
+        f"{campo}={_formatar_valor_campo(cbs.get(campo))}"
         for campo in TODOS_CAMPOS_CBS
         if campo in cbs or campo in CAMPOS_CBS_OBRIGATORIOS
     )
@@ -864,7 +901,7 @@ def exibir_relatorio(
     subseparador = "-" * 78
 
     print(separador)
-    print(f"RELATÓRIO DE CONCILIAÇÃO CBS | NI EMPRESA (API): {ni_empresa or 'NÃO IDENTIFICADO'}")
+    print(f"RELATÓRIO DE CONCILIAÇÃO CBS | NI BASE EMPRESA (API): {ni_empresa or 'NÃO IDENTIFICADO'}")
     print(separador)
 
     if arquivos_descartados:
@@ -918,8 +955,8 @@ def exibir_relatorio(
             print("       Campos divergentes:")
             for diff in item.diferencas:
                 print(
-                    f"         * {diff.campo}: API={diff.valor_api} "
-                    f"| Contabilidade={diff.valor_contabilidade}"
+                    f"         * {diff.campo}: API={_formatar_valor_campo(diff.valor_api)} "
+                    f"| Contabilidade={_formatar_valor_campo(diff.valor_contabilidade)}"
                 )
 
     if resultado.pendentes:
