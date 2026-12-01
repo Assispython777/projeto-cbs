@@ -1,6 +1,6 @@
 # Projeto CBS
 
-Busca os débitos de CBS na API de apuração e compara com as notas da contabilidade.
+Busca os débitos de CBS na API de apuração e compara com as notas da contabilidade. Também extrai os créditos de CBS (a conciliação de créditos ainda não existe).
 
 **Estágio:** testado apenas com o servidor falso incluído no projeto. Ainda não foi testado contra a Receita Federal.
 
@@ -48,6 +48,32 @@ Quando o programa pedir confirmação, digite `s`. No teste, nenhuma cota real �
 | 1015 | Sem alteração |
 | 1020 | Divergente (apurado e saldo devedor) |
 | 1030 | Somente contabilidade |
+
+## Créditos (somente extração)
+
+Com o servidor falso ligado, em outro terminal:
+
+    python CODIGO\api_cbs.py creditos
+
+- Sem argumento, ou com `debitos`, o programa busca débitos, como antes. Qualquer outro valor é recusado.
+- Os créditos vão para `CODIGO\json_api_creditos` (variável `CBS_PASTA_SAIDA_CREDITOS`), com nomes `creditos_cbs_<data>.json`.
+- O tíquete de créditos fica em `tiquete_cbs_creditos.json`, separado do de débitos (`tiquete_cbs.json`). Um nunca é retomado pelo outro.
+- Cada nova solicitação de créditos também pede confirmação `[s/N]` e gasta cota.
+
+Pontos ainda não confirmados na documentação:
+
+- O fluxo de situação e download de créditos foi assumido igual ao de débitos.
+- O limite de 4 chamadas por credencial e por API foi aplicado a créditos como uma API separada.
+
+## Endereço de produção
+
+O endereço base de produção é:
+
+    https://api.receitafederal.gov.br/apuracao-cbs
+
+Ele vai em `CBS_BASE_URL` **sem** `/v2` e **sem** `/creditos` (ou `/debitos`) no final. O programa acrescenta esses trechos.
+
+**O uso com dados reais exige autorização por escrito da empresa.** Sem ela, use apenas o servidor falso.
 
 ## Como a conciliação decide
 
@@ -130,4 +156,4 @@ O retorno pode vir vazio se não houver documentos de teste processados.
 
 ## Fora do escopo atual
 
-Créditos de CBS e banco de dados.
+Conciliação de créditos de CBS (só a extração existe) e banco de dados.

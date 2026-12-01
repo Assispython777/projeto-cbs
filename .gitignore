@@ -5,8 +5,10 @@
 
 # Dados fiscais e estado local
 CODIGO/json_api/
+CODIGO/json_api_creditos/
 CODIGO/*.json
 tiquete_cbs.json
+tiquete_cbs_creditos.json
 
 # Ambiente e IDE
 __pycache__/

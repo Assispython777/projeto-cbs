@@ -79,6 +79,99 @@ def _gerar_payload_debitos_mock(cnpj_base: str) -> dict[str, object]:
     }
 
 
+def _gerar_payload_creditos_mock(cnpj_base: str, tiquete: str) -> dict[str, object]:
+    """
+    Gera retorno de créditos com DADOS INVENTADOS, na estrutura documentada.
+    Valores zero são omitidos, exceto apurado e saldoCredor; os blocos
+    apropriacao, utilizacao e naoUtilizado aparecem sempre.
+    SUPOSIÇÃO A CONFIRMAR: o campo raiz do tíquete foi grafado "tiqueteSolicitacao".
+    """
+    agora_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "tiqueteSolicitacao": tiquete,
+        "ni": cnpj_base,
+        "niConsumidor": f"{cnpj_base}000100",
+        "geradoEm": agora_iso,
+        "apuracao": [
+            {
+                "pa": "10/2026",
+                "creditos": [
+                    {
+                        # Crédito com todos os grupos opcionais preenchidos.
+                        "origem": 0,
+                        "documento": 55,
+                        "chave": "35261098765432000188550010000002011000002015",
+                        "emissao": "2026-10-05T09:00:00Z",
+                        "registro": "2026-10-05T09:20:00Z",
+                        "atualizacao": "2026-10-20T08:00:00Z",
+                        "cbs": {
+                            "apurado": 500.00,
+                            "excedente": 20.00,
+                            "apropriacao": {
+                                "inapropriavel": 10.00,
+                                "aApropriar": 100.00,
+                                "apropriado": 390.00,
+                                "utilizacao": {
+                                    "utilizado": 300.00,
+                                    "naoUtilizado": {
+                                        "saldoCredor": 90.00,
+                                        "pedidoRessarcimento": 40.00,
+                                    },
+                                },
+                            },
+                        },
+                    },
+                    {
+                        # Crédito SEM campos opcionais (só os obrigatórios).
+                        "origem": 0,
+                        "documento": 55,
+                        "chave": "35261098765432000188550010000002021000002020",
+                        "emissao": "2026-10-12T15:45:00Z",
+                        "registro": "2026-10-12T16:00:00Z",
+                        "atualizacao": "2026-10-12T16:00:00Z",
+                        "cbs": {
+                            "apurado": 150.00,
+                            "apropriacao": {
+                                "utilizacao": {
+                                    "naoUtilizado": {"saldoCredor": 150.00},
+                                },
+                            },
+                        },
+                    },
+                ],
+            },
+            {
+                "pa": "11/2026",
+                "creditos": [
+                    {
+                        # Chave com tamanho diferente de 44 (até 100 é aceito) e saldo zerado.
+                        "origem": 30,
+                        "documento": 91,
+                        "chave": "NFSE3526110987654320001880000000000000000000000000000031",
+                        "emissao": "2026-11-03T11:10:00Z",
+                        "registro": "2026-11-03T11:30:00Z",
+                        "atualizacao": "2026-11-10T07:00:00Z",
+                        "cbs": {
+                            "apurado": 80.00,
+                            "apropriacao": {
+                                "suspenso": 5.00,
+                                "prescrito": 2.50,
+                                "apropriado": 72.50,
+                                "utilizacao": {
+                                    "inutilizavel": 1.00,
+                                    "utilizado": 70.00,
+                                    "restabelecido": 1.50,
+                                    "naoUtilizado": {"saldoCredor": 0.00},
+                                },
+                            },
+                        },
+                    },
+                ],
+            },
+        ],
+    }
+
+
 class MockCBSHandler(BaseHTTPRequestHandler):
     """Simulador local da API V2 da Apuração Assistida da CBS (Receita Federal)."""
 
@@ -149,6 +242,11 @@ class MockCBSHandler(BaseHTTPRequestHandler):
             self._handle_solicitar_debitos(cnpj_base)
             return
 
+        if rota.startswith("/v2/creditos/"):
+            cnpj_base = rota.removeprefix("/v2/creditos/").strip()
+            self._handle_solicitar(cnpj_base, "creditos")
+            return
+
         self._enviar_json(
             404,
             {"codigoErro": "NAO_ENCONTRADO", "mensagemErro": f"Rota POST '{rota}' não encontrada."},
@@ -215,6 +313,9 @@ class MockCBSHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_solicitar_debitos(self, cnpj_base: str) -> None:
+        self._handle_solicitar(cnpj_base, "debitos")
+
+    def _handle_solicitar(self, cnpj_base: str, tipo: str) -> None:
         if not self._validar_bearer_token():
             self._enviar_json(
                 401,
@@ -233,16 +334,21 @@ class MockCBSHandler(BaseHTTPRequestHandler):
             return
 
         tiquete = f"tkt-{secrets.token_hex(8)}"
-        arquivo_id = f"debitos-{secrets.token_hex(6)}.json"
+        arquivo_id = f"{tipo}-{secrets.token_hex(6)}.json"
         cenario_forcado = os.getenv("MOCK_CENARIO", "sucesso").strip().lower()
+        if tipo == "creditos":
+            payload_retorno = _gerar_payload_creditos_mock(cnpj_base, tiquete)
+        else:
+            payload_retorno = _gerar_payload_debitos_mock(cnpj_base)
 
         with _LOCK:
             _SOLICITACOES[tiquete] = {
+                "tipo": tipo,
                 "cnpj_base": cnpj_base,
                 "consultas": 0,
                 "cenario": cenario_forcado,
                 "arquivo_id": arquivo_id,
-                "payload_retorno": _gerar_payload_debitos_mock(cnpj_base),
+                "payload_retorno": payload_retorno,
             }
 
         self._enviar_json(

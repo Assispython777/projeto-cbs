@@ -32,6 +32,72 @@ def carregar_env(caminho: Path | None = None) -> None:
         os.environ.setdefault(chave.strip(), valor.strip().strip('"').strip("'"))
 
 
+@dataclass(frozen=True)
+class TipoConsulta:
+    """Configuração de cada tipo de extração (débitos ou créditos)."""
+
+    nome: str
+    rotulo: str
+    arquivo_tiquete: str
+    variavel_pasta: str
+    pasta_padrao: str
+    prefixo_arquivo: str
+
+
+# SUPOSIÇÃO A CONFIRMAR: a documentação de créditos só descreve o POST /v2/creditos/{cnpj}.
+# Situação e download foram assumidos iguais aos de débitos (/v2/situacao e /v2/download).
+TIPOS_CONSULTA: dict[str, TipoConsulta] = {
+    "debitos": TipoConsulta(
+        nome="debitos",
+        rotulo="débitos",
+        arquivo_tiquete="tiquete_cbs.json",
+        variavel_pasta="CBS_PASTA_SAIDA",
+        pasta_padrao="CODIGO/json_api",
+        prefixo_arquivo="debitos_cbs_",
+    ),
+    "creditos": TipoConsulta(
+        nome="creditos",
+        rotulo="créditos",
+        arquivo_tiquete="tiquete_cbs_creditos.json",
+        variavel_pasta="CBS_PASTA_SAIDA_CREDITOS",
+        pasta_padrao="CODIGO/json_api_creditos",
+        prefixo_arquivo="creditos_cbs_",
+    ),
+}
+TIPO_PADRAO = "debitos"
+
+
+def obter_tipo_consulta(tipo: str) -> TipoConsulta:
+    if tipo not in TIPOS_CONSULTA:
+        opcoes = ", ".join(TIPOS_CONSULTA)
+        raise ValueError(f"Tipo de consulta inválido: '{tipo}'. Use um destes: {opcoes}.")
+    return TIPOS_CONSULTA[tipo]
+
+
+def _resumir_corpo_erro(corpo: str, limite: int = 200) -> str:
+    """Resume o corpo de uma resposta de erro sem despejar dados do contribuinte."""
+    try:
+        dados = json.loads(corpo)
+    except json.JSONDecodeError:
+        dados = None
+
+    if isinstance(dados, dict):
+        campos_diagnostico = ("codigoErro", "mensagemErro", "error", "error_description", "message")
+        partes = [f"{campo}={dados[campo]}" for campo in campos_diagnostico if campo in dados]
+        if partes:
+            return "; ".join(partes)
+        return f"corpo JSON sem código de erro (campos: {', '.join(sorted(dados)) or 'nenhum'})"
+
+    texto = " ".join(corpo.split())
+    if len(texto) <= limite:
+        return texto or "corpo vazio"
+    return f"{texto[:limite]}... ({len(texto)} caracteres)"
+
+
+def _listar_campos(resp: dict[str, Any]) -> str:
+    return ", ".join(sorted(resp)) or "nenhum"
+
+
 class ErroApiCBS(Exception):
     """Erro base de comunicação ou contrato com a API da CBS."""
 
@@ -78,6 +144,7 @@ class EstadoTiquete:
     atualizado_em: str
     tea_segundos: int = 5
     arquivo_baixado: str | None = None
+    tipo: str = TIPO_PADRAO
 
 
 class RepositorioTiquete:
@@ -85,8 +152,10 @@ class RepositorioTiquete:
 
     SITUACOES_TERMINAIS: tuple[str, ...] = ("BAIXADO", "ERRO", "EXPIRADA", "INVALIDO")
 
-    def __init__(self, caminho: Path) -> None:
+    def __init__(self, caminho: Path, tipo: str = TIPO_PADRAO) -> None:
+        obter_tipo_consulta(tipo)
         self.caminho = caminho
+        self.tipo = tipo
 
     def carregar_ativo(self, cnpj_base: str) -> EstadoTiquete | None:
         if not self.caminho.exists():
@@ -100,6 +169,9 @@ class RepositorioTiquete:
             return None
 
         if dados.get("cnpj_base") != cnpj_base:
+            return None
+        # Arquivos antigos (sem o campo "tipo") só podem ser de débitos.
+        if str(dados.get("tipo", TIPO_PADRAO)) != self.tipo:
             return None
         if str(dados.get("situacao", "")).upper() in self.SITUACOES_TERMINAIS:
             return None
@@ -116,6 +188,7 @@ class RepositorioTiquete:
             atualizado_em=str(dados.get("atualizado_em", "")),
             tea_segundos=int(dados.get("tea_segundos", 5)),
             arquivo_baixado=dados.get("arquivo_baixado"),
+            tipo=self.tipo,
         )
 
     def salvar(self, estado: EstadoTiquete) -> None:
@@ -194,7 +267,7 @@ class ClienteApiCBS:
             with urlopen(requisicao, timeout=self.timeout) as resposta:
                 dados = json.loads(resposta.read().decode("utf-8"))
         except HTTPError as exc:
-            detalhe = exc.read().decode("utf-8", errors="replace")
+            detalhe = _resumir_corpo_erro(exc.read().decode("utf-8", errors="replace"))
             if exc.code in (400, 401):
                 raise ErroAutenticacaoCBS(
                     f"Autenticação recusada (HTTP {exc.code}) em {self.token_url}: {detalhe}"
@@ -259,7 +332,7 @@ class ClienteApiCBS:
                     corpo_resp = resp.read().decode("utf-8")
                     return json.loads(corpo_resp) if corpo_resp.strip() else {}
             except HTTPError as exc:
-                detalhe = exc.read().decode("utf-8", errors="replace")
+                detalhe = _resumir_corpo_erro(exc.read().decode("utf-8", errors="replace"))
                 if exc.code == 401 and tentativa == 0:
                     continue
                 if exc.code == 401:
@@ -284,14 +357,22 @@ class ClienteApiCBS:
 
     def solicitar_debitos(self, cnpj_base: str) -> EstadoTiquete:
         """Etapa 4.1: Solicita a geração assíncrona dos débitos de CBS (POST /v2/debitos/{cnpj})."""
+        return self.solicitar(cnpj_base, "debitos")
+
+    def solicitar(self, cnpj_base: str, tipo: str = TIPO_PADRAO) -> EstadoTiquete:
+        """Etapa 4.1: Solicita a geração assíncrona (POST /v2/{tipo}/{cnpj})."""
+        obter_tipo_consulta(tipo)
         cnpj_limpo = "".join(ch for ch in cnpj_base if ch.isdigit())
         if len(cnpj_limpo) != 8:
             raise ValueError(f"CBS_CNPJ_BASE deve ter 8 dígitos numéricos (recebido: '{cnpj_base}').")
 
-        resp = self._requisicao_autenticada("POST", f"/v2/debitos/{cnpj_limpo}")
+        resp = self._requisicao_autenticada("POST", f"/v2/{tipo}/{cnpj_limpo}")
         tiquete = resp.get("tiqueteSolicitacao")
         if not isinstance(tiquete, str) or not tiquete.strip():
-            raise ErroApiCBS(f"Resposta sem 'tiqueteSolicitacao' válido: {resp}")
+            raise ErroApiCBS(
+                f"Resposta de POST /v2/{tipo} sem 'tiqueteSolicitacao' válido "
+                f"(campos recebidos: {_listar_campos(resp)})."
+            )
 
         tea = resp.get("tEASegundos", 5)
         tea_int = max(1, int(tea)) if isinstance(tea, (int, float)) else 5
@@ -304,6 +385,7 @@ class ClienteApiCBS:
             criado_em=agora,
             atualizado_em=agora,
             tea_segundos=tea_int,
+            tipo=tipo,
         )
 
     def consultar_situacao(self, tiquete: str) -> dict[str, Any]:
@@ -315,10 +397,18 @@ class ClienteApiCBS:
         resp = self._requisicao_autenticada("GET", f"/v2/download/{tiquete}")
         url_assinada = resp.get("urlAssinada")
         if not isinstance(url_assinada, str) or not url_assinada.strip():
-            raise ErroApiCBS(f"Endpoint /download não retornou 'urlAssinada' válida: {resp}")
+            raise ErroApiCBS(
+                "Endpoint /download não retornou 'urlAssinada' válida "
+                f"(campos recebidos: {_listar_campos(resp)})."
+            )
         return url_assinada.strip()
 
-    def baixar_arquivo_assinado(self, url_assinada: str, pasta_saida: Path) -> Path:
+    def baixar_arquivo_assinado(
+        self,
+        url_assinada: str,
+        pasta_saida: Path,
+        prefixo_arquivo: str = "debitos_cbs_",
+    ) -> Path:
         """
         Etapa 4.4: Baixa o JSON da urlAssinada SEM cabeçalho Authorization Bearer
         (regra obrigatória da Receita Federal para URLs pré-assinadas).
@@ -334,7 +424,7 @@ class ClienteApiCBS:
             with urlopen(req, timeout=self.timeout) as resp:
                 conteudo_bytes = resp.read()
         except HTTPError as exc:
-            detalhe = exc.read().decode("utf-8", errors="replace")
+            detalhe = _resumir_corpo_erro(exc.read().decode("utf-8", errors="replace"))
             raise ErroApiCBS(
                 f"Falha ao baixar arquivo da urlAssinada (HTTP {exc.code}): {detalhe}"
             ) from exc
@@ -347,18 +437,21 @@ class ClienteApiCBS:
             raise ErroApiCBS(f"Arquivo baixado da urlAssinada não é um JSON válido: {exc}") from exc
 
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        destino = pasta_saida / f"debitos_cbs_{timestamp}.json"
+        destino = pasta_saida / f"{prefixo_arquivo}{timestamp}.json"
         temporario = destino.with_suffix(".json.tmp")
         temporario.write_bytes(conteudo_bytes)
         temporario.replace(destino)
         return destino
 
 
-def _confirmar_consumo_cota_post(cnpj_base: str) -> bool:
+def _confirmar_consumo_cota_post(cnpj_base: str, tipo: str = TIPO_PADRAO) -> bool:
     """Solicita confirmação explícita antes de disparar um novo POST que gasta cota diária."""
+    config = obter_tipo_consulta(tipo)
+    # SUPOSIÇÃO A CONFIRMAR: limite de 4 por credencial e por API, com créditos contando como API própria.
     print(
-        f"\n[AVISO DE COTA] Esta operação enviará um novo POST (/v2/debitos/{cnpj_base}) e "
-        "gastará 1 das 4 solicitações diárias permitidas pela Receita Federal."
+        f"\n[AVISO DE COTA] Esta operação enviará um novo POST de {config.rotulo.upper()} "
+        f"(/v2/{tipo}/{cnpj_base}) e gastará 1 das 4 solicitações diárias permitidas pela "
+        f"Receita Federal para a API de {config.rotulo} (limite por credencial e por API)."
     )
     try:
         resposta = input("Deseja confirmar e gastar 1 solicitação agora? [s/N]: ").strip().lower()
@@ -375,6 +468,7 @@ def executar_fluxo_extracao(
     pasta_saida: Path,
     max_tentativas_polling: int = 30,
     auto_confirmar: bool = False,
+    tipo: str = TIPO_PADRAO,
 ) -> Path:
     """
     Orquestra o fluxo completo:
@@ -383,6 +477,12 @@ def executar_fluxo_extracao(
     3. Faz polling respeitando tEASegundos até CONCLUIDA (ou marca INVALIDO em HTTP 404).
     4. Obtém urlAssinada e baixa o arquivo JSON sem Bearer token.
     """
+    config = obter_tipo_consulta(tipo)
+    if repo_tiquete.tipo != tipo:
+        raise ValueError(
+            f"Repositório de tíquete de '{repo_tiquete.tipo}' não pode ser usado para '{tipo}'."
+        )
+
     token = cliente.obter_token()
     print(f"[1/4] Token autenticado      : {token.token_type} {token.mascarado()}")
 
@@ -393,11 +493,11 @@ def executar_fluxo_extracao(
             f"(situação anterior: {estado.situacao} — sem gasto de cota)"
         )
     else:
-        if not auto_confirmar and not _confirmar_consumo_cota_post(cnpj_base):
+        if not auto_confirmar and not _confirmar_consumo_cota_post(cnpj_base, tipo):
             raise SolicitacaoCanceladaPeloUsuarioCBS(
                 "Solicitação cancelada pelo usuário. Nenhuma requisição POST foi enviada e a cota foi preservada."
             )
-        estado = cliente.solicitar_debitos(cnpj_base)
+        estado = cliente.solicitar(cnpj_base, tipo)
         repo_tiquete.salvar(estado)
         print(
             f"[2/4] Nova solicitação criada: {estado.tiquete_solicitacao} "
@@ -442,7 +542,9 @@ def executar_fluxo_extracao(
         )
         raise
 
-    arquivo_salvo = cliente.baixar_arquivo_assinado(url_assinada, pasta_saida)
+    arquivo_salvo = cliente.baixar_arquivo_assinado(
+        url_assinada, pasta_saida, config.prefixo_arquivo
+    )
 
     estado.situacao = "BAIXADO"
     estado.arquivo_baixado = str(arquivo_salvo)
@@ -452,20 +554,55 @@ def executar_fluxo_extracao(
     return arquivo_salvo
 
 
+def ler_tipo_consulta(argumentos: list[str]) -> str:
+    """Lê o tipo da linha de comando: nenhum argumento = débitos."""
+    if not argumentos:
+        return TIPO_PADRAO
+    if len(argumentos) > 1:
+        raise ValueError(f"Informe no máximo um tipo de consulta. Recebido: {' '.join(argumentos)}")
+    return obter_tipo_consulta(argumentos[0]).nome
+
+
+def _pasta_configurada(raiz: Path, config: TipoConsulta) -> Path:
+    valor = os.getenv(config.variavel_pasta, "").strip()
+    return raiz / (valor or config.pasta_padrao)
+
+
 def main() -> None:
+    try:
+        tipo = ler_tipo_consulta(sys.argv[1:])
+    except ValueError as exc:
+        print(f"[ERRO DE USO] {exc}", file=sys.stderr)
+        print("Uso: python CODIGO/api_cbs.py [debitos|creditos]  (padrão: debitos)", file=sys.stderr)
+        sys.exit(2)
+    config = TIPOS_CONSULTA[tipo]
+
     raiz = localizar_raiz_projeto()
     cliente = ClienteApiCBS.from_env(raiz / ".env")
     cnpj_base = os.getenv("CBS_CNPJ_BASE", "").strip()
-    pasta_saida = raiz / os.getenv("CBS_PASTA_SAIDA", "CODIGO/json_api")
-    repo_tiquete = RepositorioTiquete(raiz / "tiquete_cbs.json")
+    pasta_saida = _pasta_configurada(raiz, config)
+    repo_tiquete = RepositorioTiquete(raiz / config.arquivo_tiquete, tipo)
 
-    print(f"Iniciando extração CBS | Base: {cliente.base_url} | CNPJ Base: {cnpj_base}")
+    if tipo != TIPO_PADRAO:
+        pasta_debitos = _pasta_configurada(raiz, TIPOS_CONSULTA[TIPO_PADRAO])
+        if pasta_saida.resolve() == pasta_debitos.resolve():
+            print(
+                f"[ERRO DE CONFIGURAÇÃO] {config.variavel_pasta} aponta para a mesma pasta dos débitos "
+                f"({pasta_saida}). Use uma pasta separada para {config.rotulo}.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+    print(
+        f"Iniciando extração CBS ({config.rotulo}) | Base: {cliente.base_url} | CNPJ Base: {cnpj_base}"
+    )
     try:
         executar_fluxo_extracao(
             cliente=cliente,
             cnpj_base=cnpj_base,
             repo_tiquete=repo_tiquete,
             pasta_saida=pasta_saida,
+            tipo=tipo,
         )
     except SolicitacaoCanceladaPeloUsuarioCBS as exc:
         print(f"[CANCELADO] {exc}")
