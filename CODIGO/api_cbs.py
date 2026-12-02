@@ -366,7 +366,10 @@ class ClienteApiCBS:
         if len(cnpj_limpo) != 8:
             raise ValueError(f"CBS_CNPJ_BASE deve ter 8 dígitos numéricos (recebido: '{cnpj_base}').")
 
-        resp = self._requisicao_autenticada("POST", f"/v2/{tipo}/{cnpj_limpo}")
+        # A documentação exige o corpo {"urlRetorno": ""} (string vazia quando não há webhook).
+        resp = self._requisicao_autenticada(
+            "POST", f"/v2/{tipo}/{cnpj_limpo}", payload_json={"urlRetorno": ""}
+        )
         tiquete = resp.get("tiqueteSolicitacao")
         if not isinstance(tiquete, str) or not tiquete.strip():
             raise ErroApiCBS(

@@ -323,6 +323,22 @@ class MockCBSHandler(BaseHTTPRequestHandler):
             )
             return
 
+        content_length = int(self.headers.get("Content-Length", "0") or "0")
+        corpo_bruto = self.rfile.read(content_length) if content_length > 0 else b""
+        try:
+            corpo = json.loads(corpo_bruto.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            corpo = None
+        if not (isinstance(corpo, dict) and isinstance(corpo.get("urlRetorno"), str)):
+            self._enviar_json(
+                400,
+                {
+                    "codigoErro": "REQUISICAO_INVALIDA",
+                    "mensagemErro": "Corpo da requisição inválido: envie um JSON com 'urlRetorno' (string).",
+                },
+            )
+            return
+
         if not (cnpj_base.isdigit() and len(cnpj_base) == 8):
             self._enviar_json(
                 400,
