@@ -1,0 +1,185 @@
+diff --git a/CODIGO/api_cbs.py "b/CODIGO/api_cbs.py"
+index 8b036f5..4de99c5 100644
+--- a/CODIGO/api_cbs.py
++++ "b/CODIGO/api_cbs.py"	
+@@ -3,11 +3,14 @@ import csv
+ from dataclasses import asdict, dataclass
+ from datetime import datetime, timedelta, timezone
+ from email.utils import parsedate_to_datetime
++import errno
++from http.client import HTTPException
+ import json
+ import math
+ import os
+ from pathlib import Path
+ import re
++import socket
+ import sys
+ import time
+ import traceback
+@@ -43,6 +46,18 @@ CAUSAS_SEM_REPETICAO: dict[int, str] = {
+ }
+ TIPO_TODOS = "todos"                    # argumento: débitos e depois créditos
+ 
++# Tempo limite das chamadas HTTP (CBS_TIMEOUT). Sem a variável, o POST de solicitação usa 60 s,
++# para não cortar uma resposta lenta que já pode ter gastado cota.
++TIMEOUT_PADRAO_SEGUNDOS = 15
++TIMEOUT_POST_PADRAO_SEGUNDOS = 60
++# Falhas que acontecem ANTES de o POST sair da máquina (conexão recusada, rede ou host inalcançável).
++ERRNOS_ANTES_DE_ENVIAR = {errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH}
++WINERRORS_ANTES_DE_ENVIAR = {10061, 10051, 10065}  # Windows: recusada, rede e host inalcançáveis
++AVISO_RESULTADO_INCERTO = (
++    "a solicitação pode ter chegado à Receita e gastado cota; confira o painel/arquivos "
++    "antes de tentar de novo"
++)
++
+ # Registro local das solicitações (POST): só acrescenta linhas; sem NI, CNPJ ou chave.
+ ARQUIVO_LOG_SOLICITACOES = "CODIGO/log_solicitacoes.csv"
+ CABECALHO_LOG_SOLICITACOES: tuple[str, ...] = ("data_hora", "tipo", "resultado", "tiquete")
+@@ -361,6 +376,10 @@ class ErroConexaoCBS(ErroApiCBS):
+     """Falha de conexão ou tempo esgotado na rede (conta como erro na escada de espera)."""
+ 
+ 
++class ErroResultadoIncertoCBS(ErroApiCBS):
++    """POST falhou depois de enviado (ou sem como saber): não repete, pode ter gastado cota."""
++
++
+ class ErroSemRepeticaoCBS(ErroApiCBS):
+     """HTTP 401, 403 ou 404 no /token ou no POST: não repete, para na hora explicando a causa."""
+ 
+@@ -485,13 +504,15 @@ class ClienteApiCBS:
+         client_id: str,
+         client_secret: str,
+         token_url: str | None = None,
+-        timeout: int = 15,
++        timeout: int = TIMEOUT_PADRAO_SEGUNDOS,
++        timeout_post: int | None = None,
+     ) -> None:
+         self.base_url = base_url.rstrip("/")
+         self.token_url = (token_url or f"{self.base_url}/token").rstrip("/")
+         self.client_id = client_id
+         self.client_secret = client_secret
+         self.timeout = timeout
++        self.timeout_post = timeout_post or timeout
+         self._token_atual: TokenAcesso | None = None
+ 
+     @classmethod
+@@ -501,7 +522,9 @@ class ClienteApiCBS:
+         token_url = os.getenv("CBS_TOKEN_URL", "").strip() or None
+         client_id = os.getenv("CBS_CLIENT_ID", "").strip()
+         client_secret = os.getenv("CBS_CLIENT_SECRET", "").strip()
+-        timeout = int(os.getenv("CBS_TIMEOUT", "15"))
++        timeout_bruto = os.getenv("CBS_TIMEOUT", "").strip()
++        timeout = int(timeout_bruto) if timeout_bruto else TIMEOUT_PADRAO_SEGUNDOS
++        timeout_post = int(timeout_bruto) if timeout_bruto else TIMEOUT_POST_PADRAO_SEGUNDOS
+ 
+         faltantes = [
+             nome
+@@ -523,6 +546,7 @@ class ClienteApiCBS:
+             client_secret=client_secret,
+             token_url=token_url,
+             timeout=timeout,
++            timeout_post=timeout_post,
+         )
+ 
+     def _montar_basic_auth(self) -> str:
+@@ -617,8 +641,9 @@ class ClienteApiCBS:
+                 cabecalhos["Content-Type"] = "application/json; charset=utf-8"
+ 
+             req = Request(url, data=dados_bytes, headers=cabecalhos, method=metodo)
++            tempo_limite = self.timeout_post if metodo == "POST" else self.timeout
+             try:
+-                with urlopen(req, timeout=self.timeout) as resp:
++                with urlopen(req, timeout=tempo_limite) as resp:
+                     corpo_resp = resp.read().decode("utf-8")
+                     return json.loads(corpo_resp) if corpo_resp.strip() else {}
+             except HTTPError as exc:
+@@ -646,9 +671,20 @@ class ClienteApiCBS:
+                     status_http=exc.code,
+                 ) from exc
+             except (URLError, TimeoutError, ConnectionError) as exc:
++                if metodo == "POST" and not _falhou_antes_de_enviar(exc):
++                    raise ErroResultadoIncertoCBS(
++                        f"Falha depois de enviar o POST para {url_exibicao} "
++                        f"({getattr(exc, 'reason', exc)!r}): {AVISO_RESULTADO_INCERTO}."
++                    ) from exc
+                 raise ErroConexaoCBS(
+                     f"Falha de conexão com {url_exibicao}: {getattr(exc, 'reason', exc)}"
+                 ) from exc
++            except HTTPException as exc:
++                if metodo == "POST":
++                    raise ErroResultadoIncertoCBS(
++                        f"Resposta incompleta do POST para {url_exibicao} ({exc!r}): {AVISO_RESULTADO_INCERTO}."
++                    ) from exc
++                raise
+             except json.JSONDecodeError as exc:
+                 raise ErroApiCBS(f"Resposta inválida (não JSON) de {url_exibicao}: {exc}") from exc
+ 
+@@ -825,10 +861,28 @@ def esperar_com_contagem(relogio: Relogio, painel: Painel, segundos: float, moti
+     painel.fechar()
+ 
+ 
++def _falhou_antes_de_enviar(exc: BaseException) -> bool:
++    """
++    True só quando a falha foi na conexão, antes de o pedido sair da máquina:
++    conexão recusada, DNS ou rede/host inalcançável. Timeout, conexão cortada ou
++    resposta perdida contam como "depois de enviar" (ou sem como ter certeza).
++    """
++    if not isinstance(exc, URLError) or isinstance(exc, HTTPError):
++        return False
++    causa = exc.reason
++    if isinstance(causa, (ConnectionRefusedError, socket.gaierror)):
++        return True
++    if isinstance(causa, OSError) and not isinstance(causa, TimeoutError):
++        return causa.errno in ERRNOS_ANTES_DE_ENVIAR or getattr(causa, "winerror", None) in WINERRORS_ANTES_DE_ENVIAR
++    return False
++
++
+ def classificar_resultado(exc: BaseException) -> str:
+-    """Resultado para o registro: 429, erro_conexao, 401/403/404 ou erro_outro."""
++    """Resultado para o registro: 429, erro_conexao, erro_incerto, 401/403/404 ou erro_outro."""
+     if isinstance(exc, ErroLimiteRequisicoesCBS):
+         return "429"
++    if isinstance(exc, ErroResultadoIncertoCBS):
++        return "erro_incerto"
+     if isinstance(exc, ErroConexaoCBS):
+         return "erro_conexao"
+     status = getattr(exc, "status_http", None)
+@@ -846,8 +900,9 @@ def _executar_com_escada(
+ ) -> T:
+     """
+     Usada no /token e no POST de solicitação.
+-    HTTP 429 ou falha de conexão/timeout: 1º erro espera 30 min, 2º espera 240 min,
+-    3º para com mensagem dizendo quando tentar de novo.
++    HTTP 429 ou falha de conexão: 1º erro espera 30 min, 2º espera 240 min,
++    3º para com mensagem dizendo quando tentar de novo. No POST, só repete a falha de
++    conexão de antes do envio; depois do envio (ou na dúvida) para com "erro_incerto".
+     HTTP 401, 403 e 404 param na hora, explicando a causa. Outros erros também param (sem repetir).
+     """
+     erros = 0
+diff --git a/README.md "b/README.md"
+index 44eb4ea..cc25aae 100644
+--- a/README.md
++++ "b/README.md"	
+@@ -81,7 +81,11 @@ O texto é o mesmo para débitos e créditos:
+ 
+   Durante a espera, o painel mostra a contagem regressiva; Ctrl+C encerra de forma limpa. Se a resposta trouxer `Retry-After` maior que a espera da escada, vale o `Retry-After`. Os tempos ficam em constantes no topo do `api_cbs.py`.
+ - **HTTP 401, 403 e 404** no token ou no POST **não** repetem: o programa para na hora e explica a causa (401: credencial recusada; 403: sem permissão para esta API ou este CNPJ; 404: endereço errado em `CBS_BASE_URL`/`CBS_TOKEN_URL`). Outros erros HTTP também param sem repetir.
+-- **Atenção:** repetir o POST depois de uma falha de conexão pode gastar cota, se a primeira tentativa tiver chegado à Receita sem a resposta voltar.
++- **Falha de conexão no POST de solicitação:** o programa separa o antes e o depois do envio.
++  - **Antes de enviar** (conexão recusada, nome do servidor não encontrado, rede ou host inalcançável): o pedido não saiu da máquina, então segue a escada 30/240 min.
++  - **Depois de enviar, ou sem como ter certeza** (tempo esgotado esperando a resposta, conexão cortada, resposta incompleta): **não** repete. Para com o aviso "a solicitação pode ter chegado à Receita e gastado cota; confira o painel/arquivos antes de tentar de novo", registra `erro_incerto` no log e sai com código 1.
++  - No /token e nas consultas (GET), a falha de conexão segue como antes.
++- **Tempo limite (`CBS_TIMEOUT`):** sem a variável, o POST de solicitação espera a resposta por até 60 s e as outras chamadas por 15 s. Com a variável definida, o valor dela vale para todas as chamadas.
+ - **Limite da API (HTTP 429) na situação ou no download:** continua como antes. O programa espera e tenta de novo; com `Retry-After`, respeita esse valor (nunca menos de 60 s); sem ele, espera 60, 120, 240 e 480 s, e depois 600 s em cada nova tentativa.
+ - **Tempo máximo de espera:** 250 minutos (a Receita informa até 240), contados a partir do tíquete recebido. Ao atingir, o programa encerra e o tíquete continua salvo.
+ - **Ctrl+C** encerra de forma limpa. O tíquete fica salvo, e rodar o mesmo comando retoma de onde parou, sem gastar cota.
+@@ -252,7 +256,7 @@ Cada POST de solicitação (débitos ou créditos) acrescenta uma linha em `CODI
+ 
+ - Formato: UTF-8 com BOM, separador `;`, abre direto no Excel.
+ - Colunas: `data_hora` (hora local), `tipo` (`debitos`/`creditos`), `resultado` e `tiquete` (só os 8 primeiros caracteres).
+-- `resultado`: `aceita`, `429`, `erro_conexao`, `401`, `403`, `404` ou `erro_outro`. Na escada de espera, cada tentativa vira uma linha.
++- `resultado`: `aceita`, `429`, `erro_conexao` (falha antes de enviar), `erro_incerto` (falha depois de enviar; não repete), `401`, `403`, `404` ou `erro_outro`. Na escada de espera, cada tentativa vira uma linha.
+ - Não grava NI, CNPJ nem chave de nota.
+ - Retomar um tíquete salvo não gera linha, porque não há nova solicitação.
+ - Se não conseguir gravar (arquivo aberto no Excel, sem permissão), mostra um aviso e o programa segue.

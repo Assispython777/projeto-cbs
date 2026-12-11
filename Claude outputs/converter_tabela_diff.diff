@@ -1,0 +1,335 @@
+--- a/CODIGO/ler_debito.py
++++ b/CODIGO/ler_debito.py
+@@ -1144,14 +1144,32 @@
+     print(separador)
+ 
+ 
+-def main() -> None:
+-    exportar_csv = ler_opcao_csv(sys.argv[1:], "ler_debito.py")
+-    raiz = localizar_raiz_projeto()
+-    carregar_env(raiz / ".env")
++@dataclass
++class DadosDebitos:
++    """Tudo o que a leitura e a conciliação produzem (usado pela tela e pelo converter_tabela.py)."""
++    ni_empresa: str | None
++    arquivos_api: list[ArquivoDados]
++    total_api_esperados: int
++    arquivos_notas: list[ArquivoDados]
++    total_notas_esperados: int
++    arquivos_descartados: list[ArquivoDescartado]
++    ocorrencias: list[Ocorrencia]
++    nis_conhecidos: set[str]
++    atualizacoes_api: int = 0
++    resultado: ResultadoConciliacao = field(default_factory=ResultadoConciliacao)
++    base_api: dict[tuple[str, str], dict[str, Any]] | None = None
++    debitos_contabilidade: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
++
+ 
++def pastas_debitos(raiz: Path) -> tuple[Path, Path]:
++    """Pasta dos JSON da API e pasta das notas da contabilidade (variáveis do .env)."""
+     pasta_api = raiz / os.getenv("CBS_PASTA_SAIDA", "CODIGO/json_api")
+     pasta_notas = raiz / os.getenv("CBS_PASTA_NOTAS", "CODIGO/notas_contabilidade")
++    return pasta_api, pasta_notas
++
+ 
++def carregar_e_conciliar_debitos(pasta_api: Path, pasta_notas: Path) -> DadosDebitos:
++    """Lê as duas pastas, filtra o NI, consolida a API e concilia com as notas."""
+     todas_ocorrencias: list[Ocorrencia] = []
+     arquivos_descartados: list[ArquivoDescartado] = []
+     arquivos_api_brutos: list[ArquivoDados] = []
+@@ -1220,23 +1238,18 @@
+             if isinstance(valor, str) and valor.strip():
+                 nis_conhecidos.add(valor.strip())
+ 
++    dados = DadosDebitos(
++        ni_empresa=ni_empresa,
++        arquivos_api=arquivos_api,
++        total_api_esperados=len(caminhos_api),
++        arquivos_notas=arquivos_notas,
++        total_notas_esperados=len(caminhos_notas),
++        arquivos_descartados=arquivos_descartados,
++        ocorrencias=todas_ocorrencias,
++        nis_conhecidos=nis_conhecidos,
++    )
+     if not arquivos_api:
+-        exibir_relatorio(
+-            ni_empresa=ni_empresa,
+-            arquivos_api=[],
+-            total_api_esperados=len(caminhos_api),
+-            arquivos_notas=arquivos_notas,
+-            total_notas_esperados=len(caminhos_notas),
+-            arquivos_descartados=arquivos_descartados,
+-            atualizacoes_api=0,
+-            resultado=ResultadoConciliacao(),
+-            ocorrencias=todas_ocorrencias,
+-            nis_conhecidos=nis_conhecidos,
+-        )
+-        print("[PARADA CRÍTICA] Nenhum arquivo válido da API disponível para servir de base.")
+-        if exportar_csv:
+-            print("[CSV] Nada exportado: não há débitos válidos da API.")
+-        return
++        return dados
+ 
+     base_api, atualizacoes_api = consolidar_base_api(arquivos_api)
+     debitos_contabilidade, ocorrencias_notas_dup = consolidar_notas_contabilidade(arquivos_notas)
+@@ -1253,29 +1266,48 @@
+         inconsistentes_api=inconsistentes_api,
+         inconsistentes_contab=inconsistentes_contab,
+     )
++    dados.atualizacoes_api = atualizacoes_api
++    dados.resultado = resultado
++    dados.base_api = base_api
++    dados.debitos_contabilidade = debitos_contabilidade
++    return dados
++
++
++def main() -> None:
++    exportar_csv = ler_opcao_csv(sys.argv[1:], "ler_debito.py")
++    raiz = localizar_raiz_projeto()
++    carregar_env(raiz / ".env")
++
++    dados = carregar_e_conciliar_debitos(*pastas_debitos(raiz))
+ 
+     exibir_relatorio(
+-        ni_empresa=ni_empresa,
+-        arquivos_api=arquivos_api,
+-        total_api_esperados=len(caminhos_api),
+-        arquivos_notas=arquivos_notas,
+-        total_notas_esperados=len(caminhos_notas),
+-        arquivos_descartados=arquivos_descartados,
+-        atualizacoes_api=atualizacoes_api,
+-        resultado=resultado,
+-        ocorrencias=todas_ocorrencias,
+-        base_api=base_api,
+-        nis_conhecidos=nis_conhecidos,
++        ni_empresa=dados.ni_empresa,
++        arquivos_api=dados.arquivos_api,
++        total_api_esperados=dados.total_api_esperados,
++        arquivos_notas=dados.arquivos_notas,
++        total_notas_esperados=dados.total_notas_esperados,
++        arquivos_descartados=dados.arquivos_descartados,
++        atualizacoes_api=dados.atualizacoes_api,
++        resultado=dados.resultado,
++        ocorrencias=dados.ocorrencias,
++        base_api=dados.base_api,
++        nis_conhecidos=dados.nis_conhecidos,
+     )
+ 
++    if dados.base_api is None:
++        print("[PARADA CRÍTICA] Nenhum arquivo válido da API disponível para servir de base.")
++        if exportar_csv:
++            print("[CSV] Nada exportado: não há débitos válidos da API.")
++        return
++
+     if exportar_csv:
+         destino = escrever_csv(
+             pasta_relatorios(raiz),
+             "debitos_api",
+             COLUNAS_CSV_DEBITOS,
+-            _linhas_csv_debitos(arquivos_api, base_api),
++            _linhas_csv_debitos(dados.arquivos_api, dados.base_api),
+         )
+-        print(f"[CSV] {len(base_api)} débito(s) exportado(s) para: {destino}")
++        print(f"[CSV] {len(dados.base_api)} débito(s) exportado(s) para: {destino}")
+ 
+ 
+ if __name__ == "__main__":
+--- a/CODIGO/ler_credito.py
++++ b/CODIGO/ler_credito.py
+@@ -574,12 +574,23 @@
+     return linhas
+ 
+ 
+-def main() -> None:
+-    exportar_csv = ler_opcao_csv(sys.argv[1:], "ler_credito.py")
+-    raiz = localizar_raiz_projeto()
+-    carregar_env(raiz / ".env")
+-    pasta = raiz / (os.getenv("CBS_PASTA_SAIDA_CREDITOS", "").strip() or PASTA_CREDITOS_PADRAO)
++@dataclass
++class DadosCreditos:
++    """Resultado da leitura e consolidação (usado pela tela e pelo converter_tabela.py)."""
++    ni_base: str | None
++    total_encontrados: int
++    lidos: list[ArquivoCreditos]
++    validos: list[ArquivoCreditos]
++    base: BaseCreditos
++    ocorrencias: list[Ocorrencia]
++
++
++def pasta_creditos(raiz: Path) -> Path:
++    return raiz / (os.getenv("CBS_PASTA_SAIDA_CREDITOS", "").strip() or PASTA_CREDITOS_PADRAO)
++
+ 
++def carregar_creditos(pasta: Path) -> DadosCreditos:
++    """Lê todos os arquivos da pasta, filtra o NI e consolida."""
+     ocorrencias: list[Ocorrencia] = []
+     caminhos, oc_pasta = listar_arquivos_json_pasta(
+         pasta=pasta, prefixo_rotulo="API", origem_sistema="SISTEMA (PASTA CRÉDITOS)",
+@@ -597,14 +608,22 @@
+     ni_base, validos, oc_ni = filtrar_ni(lidos)
+     ocorrencias.extend(oc_ni)
+     base = consolidar(validos)
++    return DadosCreditos(ni_base, len(caminhos), lidos, validos, base, ocorrencias)
++
++
++def main() -> None:
++    exportar_csv = ler_opcao_csv(sys.argv[1:], "ler_credito.py")
++    raiz = localizar_raiz_projeto()
++    carregar_env(raiz / ".env")
+ 
+-    exibir_relatorio_creditos(ni_base, len(caminhos), validos, base, ocorrencias,
+-                              nis_conhecidos=coletar_nis(lidos))
++    d = carregar_creditos(pasta_creditos(raiz))
++    exibir_relatorio_creditos(d.ni_base, d.total_encontrados, d.validos, d.base, d.ocorrencias,
++                              nis_conhecidos=coletar_nis(d.lidos))
+ 
+     if exportar_csv:
+         destino = escrever_csv(pasta_relatorios(raiz), "creditos_api", COLUNAS_CSV_CREDITOS,
+-                               linhas_csv_creditos(base))
+-        print(f"[CSV] {len(base.creditos)} crédito(s) exportado(s) para: {destino}")
++                               linhas_csv_creditos(d.base))
++        print(f"[CSV] {len(d.base.creditos)} crédito(s) exportado(s) para: {destino}")
+ 
+ 
+ if __name__ == "__main__":
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,4 +1,4 @@
+-﻿﻿# Segredos e ambiente
++﻿# Segredos e ambiente
+ .env
+ .env.*
+ !.env.example
+@@ -7,6 +7,8 @@
+ CODIGO/json_api/
+ CODIGO/json_api_creditos/
+ CODIGO/relatorios/
++CODIGO/excel_debitos/
++CODIGO/excel_creditos/
+ CODIGO/*.json
+ tiquete_cbs.json
+ tiquete_cbs_creditos.json
+--- a/.env.example
++++ b/.env.example
+@@ -1,4 +1,4 @@
+-﻿﻿# Credenciais de Acesso - API Piloto CBS (Receita Federal / SERPRO)
++﻿# Credenciais de Acesso - API Piloto CBS (Receita Federal / SERPRO)
+ CBS_BASE_URL=http://127.0.0.1:8000
+ CBS_TOKEN_URL=http://127.0.0.1:8000/token
+ CBS_CLIENT_ID=seu_client_id_aqui
+@@ -9,6 +9,9 @@
+ CBS_PASTA_SAIDA_CREDITOS=CODIGO/json_api_creditos
+ CBS_PASTA_RELATORIOS=CODIGO/relatorios
+ CBS_PASTA_NOTAS=CODIGO/notas_contabilidade
++# Planilhas geradas por converter_tabela.py (uma pasta para cada tipo; fora do Git).
++CBS_PASTA_EXCEL_DEBITOS=CODIGO/excel_debitos
++CBS_PASTA_EXCEL_CREDITOS=CODIGO/excel_creditos
+ # 1 = mascara a chave da nota na TELA (6 primeiros e 4 últimos caracteres). Vazio = chave completa.
+ # O CSV nunca mascara.
+ CBS_MASCARAR_CHAVE=
+--- a/README.md
++++ b/README.md
+@@ -8,7 +8,14 @@
+ 
+ - Python 3.10 ou superior
+ - Git
+-- Nenhuma biblioteca extra para instalar
++- Para buscar, conciliar e exportar CSV: nenhuma biblioteca extra
++- Para gerar Excel (`converter_tabela.py`): `openpyxl`
++- Para o backup no MySQL (`backup_mysql.py`, opcional): `mysql-connector-python` ou `pymysql`
++
++Instalação das bibliotecas:
++
++    python -m pip install openpyxl
++    python -m pip install mysql-connector-python
+ 
+ ## Teste com o servidor falso
+ 
+@@ -78,6 +85,8 @@
+ | `CBS_DEBUG` | vazio | Com `1`, os erros mostram o traceback completo (sem isso aparecem só tipo, mensagem, arquivo/linha e causa). Pode conter dados do contribuinte: não envie a terceiros. |
+ | `CBS_MASCARAR_CHAVE` | vazio | Com `1`, mascara a chave da nota na tela dos relatórios (veja "Máscara na tela"). O CSV nunca mascara. |
+ | `CBS_ESPERA_TESTE` | vazio | **Só para o servidor falso.** Encurta as esperas reais para esse número de segundos. É ignorada se `CBS_BASE_URL` não for `127.0.0.1` ou `localhost`. |
++| `CBS_PASTA_EXCEL_DEBITOS` | `CODIGO/excel_debitos` | Onde o `converter_tabela.py` grava o Excel de débitos. Criada se não existir. Fora do Git. |
++| `CBS_PASTA_EXCEL_CREDITOS` | `CODIGO/excel_creditos` | Onde o `converter_tabela.py` grava o Excel de créditos. Criada se não existir. Fora do Git. |
+ 
+ Cenários do servidor falso (variável `MOCK_CENARIO`, definida no terminal do servidor antes de ligá-lo):
+ 
+@@ -152,6 +161,72 @@
+ 
+ Campo que não está na documentação não quebra o programa: aparece na linha `campos extras encontrados: ...` e na coluna `campos_extras`.
+ 
++## Converter para tabela (Excel)
++
++O fluxo é **JSON -> Excel**. Os JSON baixados da API continuam sendo a base: o conversor só lê, nunca altera um JSON nem as notas. O Excel é uma visão para o contador e pode ser gerado de novo a qualquer momento.
++
++    python CODIGO\converter_tabela.py debitos
++    python CODIGO\converter_tabela.py creditos
++    python CODIGO\converter_tabela.py todos
++
++Sem argumento, aparece um menu:
++
++    1 - Débitos
++    2 - Créditos
++    3 - Ambos
++    0 - Sair
++
++Opção inválida repete o menu. Argumento desconhecido encerra com a mensagem de uso (código 2).
++
++**Pastas (débito e crédito separados)**
++
++| Conteúdo | Débitos | Créditos |
++|---|---|---|
++| JSON da API (entrada) | `CBS_PASTA_SAIDA` (`CODIGO\json_api`) | `CBS_PASTA_SAIDA_CREDITOS` (`CODIGO\json_api_creditos`) |
++| Excel (saída) | `CBS_PASTA_EXCEL_DEBITOS` (`CODIGO\excel_debitos`) | `CBS_PASTA_EXCEL_CREDITOS` (`CODIGO\excel_creditos`) |
++
++- Um arquivo por execução e por tipo: `debitos_<AAAAMMDD_HHMMSS>.xlsx` e `creditos_<AAAAMMDD_HHMMSS>.xlsx`. O arquivo é gravado num temporário e renomeado no fim.
++- As pastas de Excel estão no `.gitignore`: as planilhas têm valores completos, sem máscara.
++- Débitos: mesma leitura e conciliação do `ler_debito.py` (todos os arquivos da pasta; o arquivo de `geradoEm` mais novo vence). Se houver notas em `CBS_PASTA_NOTAS`, entra a aba Conciliação; se não houver, a planilha sai sem ela e a tela avisa (não é erro).
++- Créditos: mesma leitura e consolidação do `ler_credito.py`.
++- JSON com `"apuracao": []` gera a planilha mesmo assim, só com os cabeçalhos, e a tela avisa.
++- Se aparecer "Sem permissão para gravar", feche a planilha da pasta que estiver aberta no Excel e rode de novo. O detalhe técnico só aparece com `CBS_DEBUG=1`.
++
++**Abas**
++
++| Aba | Conteúdo |
++|---|---|
++| Resumo | Tipo, NI base, data de geração, arquivos encontrados e lidos, registros, pendências, ocorrências e a lista dos arquivos de origem (nome e `tiqueteSolicitacao` resumido). Sem fórmulas. |
++| Dados | Uma linha por débito ou crédito, com as mesmas colunas do CSV. Valores como número (formato `#.##0,00`) e datas como data/hora (em UTC). `ni`, `niConsumidor` e `chave` sempre como texto. `origem` e `documento` como "código - nome". Cabeçalho congelado, autofiltro, ordem por PA e emissão. |
++| Totais por PA | Uma linha por PA com fórmulas `SUMIFS`/`COUNTIFS` que leem a aba Dados, e uma linha de total geral com `SUM`. Débitos: todos os campos de `cbs`. Créditos: `apurado`, `excedente` e as partes de `apropriacao`, `utilizacao` e `naoUtilizado`. |
++| Conciliação | Só débitos, quando há notas. Uma linha por débito (chave + emissão) com o status (sem alteração, divergente, pendente, somente API, somente contabilidade), os valores da API e da contabilidade lado a lado e os campos divergentes. É o mesmo resultado do `ler_debito.py`. |
++| Ocorrências | Severidade, arquivo, tipo, identificador e detalhe. |
++
++- **Créditos pendentes ficam fora da soma** em "Totais por PA", como no `ler_credito.py`. Uma nota no topo da aba diz isso. Na fórmula, só entram as linhas com a coluna `pendencias` vazia.
++- Texto vindo da API é sempre gravado como texto. Um valor que comece com `=`, `+`, `-` ou `@` nunca vira fórmula.
++
++## Backup no MySQL (somente os JSON)
++
++O banco guarda **só os JSON**, como vieram da API. O Excel nunca vai para o banco.
++
++1. Criar a tabela uma vez: rodar `CODIGO\sql\cbs_json_backup.sql` no MySQL (tabela `cbs_json_arquivo`).
++2. Preencher no `.env` as variáveis `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER` e `MYSQL_PASSWORD`.
++3. Conferir antes, sem conectar:
++
++        python CODIGO\backup_mysql.py --dry-run
++
++4. Enviar:
++
++        python CODIGO\backup_mysql.py
++        python CODIGO\backup_mysql.py --tipo debitos
++
++- Lê as duas pastas de JSON (`--tipo debitos`, `creditos` ou `todos`; padrão `todos`).
++- Cada arquivo é identificado pelo SHA-256 dos seus bytes. Arquivo que já está no banco (mesmo tipo e mesmo hash) é pulado, mesmo que tenha sido renomeado.
++- `--dry-run` só lista o que seria enviado. Ele não conecta, então não sabe quais já estão no banco.
++- A senha nunca é impressa. Erro de conexão aparece em português, sem traceback (traceback só com `CBS_DEBUG=1`).
++- Sem `mysql-connector-python` nem `pymysql` instalados, o programa diz como instalar e sai com código 3.
++- Ainda não foi testado contra um MySQL real.
++
+ ## Máscara na tela
+ 
+ - Na tela (relatórios e caderno de ocorrências), `ni` e `niConsumidor` aparecem mascarados: ficam os 2 primeiros e os 2 últimos dígitos (`12345678` vira `12****78`; `12345678000100` vira `12**********00`). Vale também para o título "NI BASE" e para as ocorrências que citam NI.
+@@ -304,4 +379,4 @@
+ 
+ ## Fora do escopo atual
+ 
+-Conciliação de créditos de CBS com notas da contabilidade (só a extração e a leitura existem), fórmula do saldo credor e banco de dados.
++Conciliação de créditos de CBS com notas da contabilidade (só a extração e a leitura existem) e fórmula do saldo credor. O banco de dados tem só a estrutura do backup dos JSON, ainda não testada contra um MySQL real.

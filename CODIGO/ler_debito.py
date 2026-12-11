@@ -6,7 +6,22 @@ from enum import Enum
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any, Literal
+
+from cbs_csv import celula_texto, escrever_csv, ler_opcao_csv, pasta_relatorios
+from cbs_tabelas import (
+    chave_ordenacao_pa,
+    descrever_documento,
+    descrever_origem,
+    exibir_chave,
+    exibir_identificador_ocorrencia,
+    formatar_decimal_br,
+    mascarar_identificador,
+    mascarar_nis_no_texto,
+    resumir_tiquete,
+    texto_ou_ausente,
+)
 
 
 CAMPOS_CBS_OBRIGATORIOS: tuple[str, ...] = ("apurado", "saldoDevedor")
@@ -18,6 +33,23 @@ CAMPOS_CBS_OPCIONAIS: tuple[str, ...] = (
     "pgtoAntecipado",
 )
 TODOS_CAMPOS_CBS: tuple[str, ...] = CAMPOS_CBS_OBRIGATORIOS + CAMPOS_CBS_OPCIONAIS
+
+# Campos documentados (só para exibição, exportação e aviso de campos extras;
+# a conciliação continua usando TODOS_CAMPOS_CBS como antes).
+CAMPOS_RAIZ_DOC: tuple[str, ...] = ("tiqueteSolicitacao", "ni", "niConsumidor", "geradoEm", "apuracao")
+CAMPOS_APURACAO_DOC: tuple[str, ...] = ("pa", "debitos")
+CAMPOS_DEBITO_DOC: tuple[str, ...] = (
+    "origem", "documento", "chave", "emissao", "registro", "atualizacao", "cbs",
+)
+CAMPOS_CBS_EXIBICAO: tuple[str, ...] = (
+    "apurado", "saldoDevedor", "excedente", "inexigivel", "suspenso", "pgtoAntecipado", "extinto",
+)
+COLUNAS_CSV_DEBITOS: list[str] = [
+    "arquivo", "pa", "tiqueteSolicitacao", "ni", "niConsumidor", "geradoEm",
+    "origem", "documento", "chave", "emissao", "registro", "atualizacao",
+    *(f"cbs.{campo}" for campo in CAMPOS_CBS_EXIBICAO),
+    "campos_extras",
+]
 
 
 def localizar_raiz_projeto() -> Path:
@@ -49,7 +81,7 @@ class Severidade(str, Enum):
 class Ocorrencia:
     origem: str                  # Ex: "API 1 (debitos_cbs_...json)", "NOTA 1 (notas_...json)"
     severidade: Severidade
-    tipo: str                    # Ex: "chave_invalida", "codificacao_invalida", "saldo_inconsistente"
+    tipo: str                    # Ex: "chave_invalida", "codificacao_invalida", "campo_ausente"
     identificador: str | None    # Chave|emissão quando houver
     detalhe: str                 # Mensagem descritiva
 
@@ -69,6 +101,10 @@ class ArquivoDados:
     ni: str | None
     gerado_em: datetime
     debitos: dict[tuple[str, str], dict[str, Any]]
+    tiquete: Any = None
+    ni_consumidor: Any = None
+    gerado_em_texto: Any = None
+    campos_extras: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -82,7 +118,6 @@ class DiferencaCampo:
 class ItemConciliado:
     identificador: tuple[str, str]
     nota_api: dict[str, Any]
-    alerta_saldo: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,7 +126,6 @@ class ItemDivergente:
     nota_api: dict[str, Any]
     nota_contabilidade: dict[str, Any]
     diferencas: list[DiferencaCampo]
-    alerta_saldo: str | None = None
 
 
 @dataclass(frozen=True)
@@ -473,6 +507,7 @@ def ler_arquivo_json(
         return None, ocorrencias
 
     debitos_arquivo: dict[tuple[str, str], dict[str, Any]] = {}
+    extras_arquivo: list[str] = [f"raiz.{k}" for k in dados if k not in CAMPOS_RAIZ_DOC]
 
     for idx_ap, apuracao in enumerate(apuracoes):
         if not isinstance(apuracao, dict):
@@ -487,6 +522,7 @@ def ler_arquivo_json(
             )
             continue
 
+        extras_arquivo.extend(f"apuracao.{k}" for k in apuracao if k not in CAMPOS_APURACAO_DOC)
         pa = apuracao.get("pa")
         if not isinstance(pa, str) or not pa.strip():
             ocorrencias.append(
@@ -563,12 +599,19 @@ def ler_arquivo_json(
                 )
                 continue
 
+            extras_debito = [f"debito.{k}" for k in debito if k not in CAMPOS_DEBITO_DOC]
+            cbs_bruto = debito.get("cbs")
+            if isinstance(cbs_bruto, dict):
+                extras_debito.extend(f"cbs.{k}" for k in cbs_bruto if k not in TODOS_CAMPOS_CBS)
+            extras_arquivo.extend(extras_debito)
+
             debitos_arquivo[identificador] = {
                 **debito,
                 "chave": chave_limpa,
                 "emissao": emissao_limpa,
                 "pa": pa_normalizado,
                 "_origem": origem,
+                "_extras": extras_debito,
             }
 
     return ArquivoDados(
@@ -577,6 +620,10 @@ def ler_arquivo_json(
         ni=ni_limpo,
         gerado_em=gerado_em,
         debitos=debitos_arquivo,
+        tiquete=dados.get("tiqueteSolicitacao"),
+        ni_consumidor=dados.get("niConsumidor"),
+        gerado_em_texto=dados.get("geradoEm"),
+        campos_extras=tuple(dict.fromkeys(extras_arquivo)),
     ), ocorrencias
 
 
@@ -626,16 +673,14 @@ def consolidar_notas_contabilidade(
     return base_notas, ocorrencias
 
 
-def validar_formula_saldo(
+def validar_campos_cbs(
     debitos: dict[tuple[str, str], dict[str, Any]],
-) -> tuple[list[Ocorrencia], set[tuple[str, str]]]:
+) -> list[Ocorrencia]:
     """
-    Confere a integridade matemática do bloco 'cbs' de cada débito.
-    Retorna as ocorrências geradas e o conjunto de identificadores cuja
-    fórmula de saldo falhou (para sinalização na Opção B).
+    Confere a estrutura do bloco 'cbs' de cada débito: bloco presente, campos
+    obrigatórios presentes e valores numéricos. Não faz conta com os valores.
     """
     ocorrencias: list[Ocorrencia] = []
-    saldos_inconsistentes: set[tuple[str, str]] = set()
 
     for identificador, debito in debitos.items():
         id_str = f"{identificador[0]}|{identificador[1]}"
@@ -649,7 +694,7 @@ def validar_formula_saldo(
                     severidade=Severidade.ERRO,
                     tipo="campo_ausente",
                     identificador=id_str,
-                    detalhe="Objeto 'cbs' ausente ou inválido para conferência de saldo.",
+                    detalhe="Objeto 'cbs' ausente ou inválido.",
                 )
             )
             continue
@@ -670,13 +715,10 @@ def validar_formula_saldo(
             )
             continue
 
-        valores_dec: dict[str, Decimal] = {}
-        campo_invalido = False
         campos_verificar = sorted(set(TODOS_CAMPOS_CBS) | set(cbs.keys()))
 
         for campo in campos_verificar:
-            val_dec = _normalizar_valor_cbs(cbs.get(campo))
-            if val_dec is None:
+            if _normalizar_valor_cbs(cbs.get(campo)) is None:
                 ocorrencias.append(
                     Ocorrencia(
                         origem=origem,
@@ -686,39 +728,9 @@ def validar_formula_saldo(
                         detalhe=f"Valor não numérico em 'cbs.{campo}': {cbs.get(campo)!r}.",
                     )
                 )
-                campo_invalido = True
                 break
-            valores_dec[campo] = val_dec
 
-        if campo_invalido:
-            continue
-
-        saldo_calculado = (
-            valores_dec["apurado"]
-            - valores_dec["extinto"]
-            - valores_dec["suspenso"]
-            - valores_dec["inexigivel"]
-        )
-        saldo_informado = valores_dec["saldoDevedor"]
-
-        if saldo_informado != saldo_calculado:
-            saldos_inconsistentes.add(identificador)
-            ocorrencias.append(
-                Ocorrencia(
-                    origem=origem,
-                    severidade=Severidade.ERRO,
-                    tipo="saldo_inconsistente",
-                    identificador=id_str,
-                    detalhe=(
-                        f"Divergência no saldoDevedor: informado={saldo_informado}, "
-                        f"calculado={saldo_calculado} "
-                        f"(apurado={valores_dec['apurado']} - extinto={valores_dec['extinto']} "
-                        f"- suspenso={valores_dec['suspenso']} - inexigivel={valores_dec['inexigivel']})."
-                    ),
-                )
-            )
-
-    return ocorrencias, saldos_inconsistentes
+    return ocorrencias
 
 
 def _diagnosticar_elegibilidade_cbs(debito: dict[str, Any], lado: str) -> list[str]:
@@ -774,29 +786,9 @@ def _comparar_bloco_cbs(
     return diferencas
 
 
-def _montar_alerta_saldo(
-    identificador: tuple[str, str],
-    inconsistentes_api: set[tuple[str, str]],
-    inconsistentes_contab: set[tuple[str, str]],
-) -> str | None:
-    """Identifica se o débito possui inconsistência de saldo em alguma das bases (Opção B)."""
-    erro_api = identificador in inconsistentes_api
-    erro_contab = identificador in inconsistentes_contab
-
-    if erro_api and erro_contab:
-        return "API e Contabilidade"
-    if erro_api:
-        return "API"
-    if erro_contab:
-        return "Contabilidade"
-    return None
-
-
 def conciliar_debitos(
     base_api: dict[tuple[str, str], dict[str, Any]],
     debitos_contabilidade: dict[tuple[str, str], dict[str, Any]],
-    inconsistentes_api: set[tuple[str, str]],
-    inconsistentes_contab: set[tuple[str, str]],
 ) -> ResultadoConciliacao:
     """Cruza a base consolidada da API contra os débitos consolidados da contabilidade."""
     resultado = ResultadoConciliacao()
@@ -833,9 +825,6 @@ def conciliar_debitos(
             continue
 
         diferencas = _comparar_bloco_cbs(deb_api, deb_contab)
-        alerta_saldo = _montar_alerta_saldo(
-            identificador, inconsistentes_api, inconsistentes_contab
-        )
 
         if diferencas:
             resultado.divergentes.append(
@@ -844,7 +833,6 @@ def conciliar_debitos(
                     nota_api=deb_api,
                     nota_contabilidade=deb_contab,
                     diferencas=diferencas,
-                    alerta_saldo=alerta_saldo,
                 )
             )
         else:
@@ -852,7 +840,6 @@ def conciliar_debitos(
                 ItemConciliado(
                     identificador=identificador,
                     nota_api=deb_api,
-                    alerta_saldo=alerta_saldo,
                 )
             )
 
@@ -860,30 +847,107 @@ def conciliar_debitos(
 
 
 def _formatar_valor_campo(valor_bruto: Any) -> str:
-    """Formata valores numéricos sem exibir Decimal('...') na saída."""
+    """Formata com vírgula decimal (ausente = 0,00); valor não numérico aparece como veio."""
     valor_dec = _normalizar_valor_cbs(valor_bruto)
     if valor_dec is not None:
-        if valor_dec == valor_dec.quantize(Decimal("0.01")):
-            return f"{valor_dec:.2f}"
-        return str(valor_dec)
+        return formatar_decimal_br(valor_dec)
     return repr(valor_bruto)
 
 
-def _formatar_resumo_nota(nota: dict[str, Any]) -> str:
-    """Formata uma nota de débito de forma legível sem despejar dicionário cru."""
+def _formatar_resumo_nota(nota: dict[str, Any], completo: bool = False) -> str:
+    """
+    Formata uma nota de débito sem despejar dicionário cru. Mostra todos os campos
+    de 'cbs' (ausente = 0,00). Com completo=True (notas da API), mostra também
+    origem, documento, registro, atualização e campos extras.
+    """
+    identificacao = f"Origem={nota.get('_origem')} | PA={nota.get('pa') or 'N/A'}"
+    if completo:
+        identificacao += (
+            f" | origem={descrever_origem(nota.get('origem'))}"
+            f" | documento={descrever_documento(nota.get('documento'))}"
+            f" | registro={texto_ou_ausente(nota.get('registro'))}"
+            f" | atualizacao={texto_ou_ausente(nota.get('atualizacao'))}"
+        )
+
     cbs = nota.get("cbs")
     if not isinstance(cbs, dict):
-        return f"Origem={nota.get('_origem')} | PA={nota.get('pa') or 'N/A'} | CBS=<ausente/inválido>"
+        texto = f"{identificacao} | CBS=<ausente/inválido>"
+    else:
+        campos_str = ", ".join(
+            f"{campo}={_formatar_valor_campo(cbs.get(campo))}" for campo in CAMPOS_CBS_EXIBICAO
+        )
+        texto = f"{identificacao} | CBS({campos_str})"
 
-    campos_str = ", ".join(
-        f"{campo}={_formatar_valor_campo(cbs.get(campo))}"
-        for campo in TODOS_CAMPOS_CBS
-        if campo in cbs or campo in CAMPOS_CBS_OBRIGATORIOS
+    extras = nota.get("_extras")
+    if completo and extras:
+        texto += f" | campos extras encontrados: {', '.join(extras)}"
+    return texto
+
+
+def _exibir_dados_completos_api(
+    arquivos_api: list[ArquivoDados],
+    base_api: dict[tuple[str, str], dict[str, Any]],
+    subseparador: str,
+) -> None:
+    """Mostra todos os campos documentados de cada arquivo e de cada débito da API."""
+    print(f"\n{subseparador}")
+    print("DADOS COMPLETOS DA API (TODOS OS CAMPOS; AUSENTE = 0,00)")
+    print(subseparador)
+    for arq in arquivos_api:
+        print(
+            f"  {arq.origem}: tiqueteSolicitacao={resumir_tiquete(arq.tiquete)} | "
+            f"ni={mascarar_identificador(arq.ni)} | niConsumidor={mascarar_identificador(arq.ni_consumidor)} | "
+            f"geradoEm={texto_ou_ausente(arq.gerado_em_texto)} | débitos={len(arq.debitos)}"
+        )
+        if arq.campos_extras:
+            print(f"       campos extras encontrados: {', '.join(arq.campos_extras)}")
+
+    debitos_ordenados = sorted(
+        base_api.values(),
+        key=lambda d: (chave_ordenacao_pa(d.get("pa")), d.get("chave", ""), d.get("emissao", "")),
     )
-    return (
-        f"Origem={nota.get('_origem')} | PA={nota.get('pa') or 'N/A'} | "
-        f"CBS({campos_str})"
+    pa_atual: Any = object()
+    for debito in debitos_ordenados:
+        if debito.get("pa") != pa_atual:
+            pa_atual = debito.get("pa")
+            print(f"\n  PA {pa_atual or 'N/A'}")
+        print(f"  - Chave: {exibir_chave(debito.get('chave'))} | Emissão: {debito.get('emissao')}")
+        print(f"       {_formatar_resumo_nota(debito, completo=True)}")
+
+
+def _linhas_csv_debitos(
+    arquivos_api: list[ArquivoDados],
+    base_api: dict[tuple[str, str], dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Uma linha por débito da base consolidada da API, uma coluna por campo documentado."""
+    por_origem = {arq.origem: arq for arq in arquivos_api}
+    linhas: list[dict[str, str]] = []
+    debitos_ordenados = sorted(
+        base_api.values(),
+        key=lambda d: (chave_ordenacao_pa(d.get("pa")), d.get("chave", ""), d.get("emissao", "")),
     )
+    for debito in debitos_ordenados:
+        arq = por_origem.get(debito.get("_origem"))
+        cbs = debito.get("cbs") if isinstance(debito.get("cbs"), dict) else {}
+        linha = {
+            "arquivo": arq.caminho.name if arq else str(debito.get("_origem", "")),
+            "pa": celula_texto(debito.get("pa")),
+            "tiqueteSolicitacao": resumir_tiquete(arq.tiquete) if arq else "ausente",
+            "ni": celula_texto(arq.ni if arq else None),
+            "niConsumidor": celula_texto(arq.ni_consumidor if arq else None),
+            "geradoEm": celula_texto(arq.gerado_em_texto if arq else None),
+            "origem": descrever_origem(debito.get("origem")),
+            "documento": descrever_documento(debito.get("documento")),
+            "chave": celula_texto(debito.get("chave")),
+            "emissao": celula_texto(debito.get("emissao")),
+            "registro": celula_texto(debito.get("registro")),
+            "atualizacao": celula_texto(debito.get("atualizacao")),
+            "campos_extras": ", ".join(debito.get("_extras") or []),
+        }
+        for campo in CAMPOS_CBS_EXIBICAO:
+            linha[f"cbs.{campo}"] = celula_texto(_formatar_valor_campo(cbs.get(campo)))
+        linhas.append(linha)
+    return linhas
 
 
 def exibir_relatorio(
@@ -896,12 +960,17 @@ def exibir_relatorio(
     atualizacoes_api: int,
     resultado: ResultadoConciliacao,
     ocorrencias: list[Ocorrencia],
+    base_api: dict[tuple[str, str], dict[str, Any]] | None = None,
+    nis_conhecidos: set[str] | None = None,
 ) -> None:
+    # Máscara só na tela: NI sempre; chave só com CBS_MASCARAR_CHAVE=1. CSV e cálculos usam o valor completo.
+    nis = nis_conhecidos or set()
     separador = "=" * 78
     subseparador = "-" * 78
 
     print(separador)
-    print(f"RELATÓRIO DE CONCILIAÇÃO CBS | NI BASE EMPRESA (API): {ni_empresa or 'NÃO IDENTIFICADO'}")
+    ni_titulo = mascarar_identificador(ni_empresa) if ni_empresa else "NÃO IDENTIFICADO"
+    print(f"RELATÓRIO DE CONCILIAÇÃO CBS | NI BASE EMPRESA (API): {ni_titulo}")
     print(separador)
 
     if arquivos_descartados:
@@ -910,7 +979,7 @@ def exibir_relatorio(
             "descartado(s) antes da conciliação:"
         )
         for desc in arquivos_descartados:
-            print(f"    * [{desc.categoria}] {desc.origem} ({desc.tipo}): {desc.motivo}")
+            print(mascarar_nis_no_texto(f"    * [{desc.categoria}] {desc.origem} ({desc.tipo}): {desc.motivo}", nis))
         print(subseparador)
 
     print(
@@ -930,13 +999,8 @@ def exibir_relatorio(
         print(subseparador)
         for item in resultado.sem_alteracao:
             chave, emissao = item.identificador
-            tag_status = (
-                f"[OK - SALDO INCONSISTENTE ({item.alerta_saldo})]"
-                if item.alerta_saldo
-                else "[OK]"
-            )
-            print(f"  {tag_status} Chave: {chave} | Emissão: {emissao}")
-            print(f"       API -> {_formatar_resumo_nota(item.nota_api)}")
+            print(f"  [OK] Chave: {exibir_chave(chave)} | Emissão: {emissao}")
+            print(f"       API -> {_formatar_resumo_nota(item.nota_api, completo=True)}")
 
     if resultado.divergentes:
         print(f"\n{subseparador}")
@@ -944,13 +1008,8 @@ def exibir_relatorio(
         print(subseparador)
         for item in resultado.divergentes:
             chave, emissao = item.identificador
-            extra_saldo = (
-                f" [SALDO INCONSISTENTE: {item.alerta_saldo}]"
-                if item.alerta_saldo
-                else ""
-            )
-            print(f"  [DIVERGENTE]{extra_saldo} Chave: {chave} | Emissão: {emissao}")
-            print(f"       Nota API          -> {_formatar_resumo_nota(item.nota_api)}")
+            print(f"  [DIVERGENTE] Chave: {exibir_chave(chave)} | Emissão: {emissao}")
+            print(f"       Nota API          -> {_formatar_resumo_nota(item.nota_api, completo=True)}")
             print(f"       Nota Contabilidade-> {_formatar_resumo_nota(item.nota_contabilidade)}")
             print("       Campos divergentes:")
             for diff in item.diferencas:
@@ -965,8 +1024,8 @@ def exibir_relatorio(
         print(subseparador)
         for item in resultado.pendentes:
             chave, emissao = item.identificador
-            print(f"  [PENDENTE] Chave: {chave} | Emissão: {emissao}")
-            print(f"       Nota API          -> {_formatar_resumo_nota(item.nota_api)}")
+            print(f"  [PENDENTE] Chave: {exibir_chave(chave)} | Emissão: {emissao}")
+            print(f"       Nota API          -> {_formatar_resumo_nota(item.nota_api, completo=True)}")
             print(f"       Nota Contabilidade-> {_formatar_resumo_nota(item.nota_contabilidade)}")
             for motivo in item.motivos:
                 print(f"         * {motivo}")
@@ -982,7 +1041,7 @@ def exibir_relatorio(
         print(f"DÉBITOS SOMENTE NA API (AUSENTES NA CONTABILIDADE){aviso_notas}")
         print(subseparador)
         for chave, emissao in resultado.somente_api:
-            print(f"  - {chave} | Emissão: {emissao}")
+            print(f"  - {exibir_chave(chave)} | Emissão: {emissao}")
 
     if resultado.somente_contabilidade:
         api_descartada = any(d.categoria == "API" for d in arquivos_descartados)
@@ -995,7 +1054,10 @@ def exibir_relatorio(
         print(f"DÉBITOS SOMENTE NA CONTABILIDADE (AUSENTES NA API){aviso_api}")
         print(subseparador)
         for chave, emissao in resultado.somente_contabilidade:
-            print(f"  - {chave} | Emissão: {emissao}")
+            print(f"  - {exibir_chave(chave)} | Emissão: {emissao}")
+
+    if base_api is not None:
+        _exibir_dados_completos_api(arquivos_api, base_api, subseparador)
 
     print(f"\n{subseparador}")
     print(f"CADERNO DE OCORRÊNCIAS ({len(ocorrencias)})")
@@ -1004,18 +1066,38 @@ def exibir_relatorio(
         print("  Nenhuma ocorrência registrada.")
     else:
         for oc in ocorrencias:
-            id_str = f" [{oc.identificador}]" if oc.identificador else ""
-            print(f"  [{oc.severidade.value.upper()}] {oc.origem} | {oc.tipo}{id_str}: {oc.detalhe}")
+            id_str = f" [{exibir_identificador_ocorrencia(oc.identificador)}]" if oc.identificador else ""
+            linha = f"  [{oc.severidade.value.upper()}] {oc.origem} | {oc.tipo}{id_str}: {oc.detalhe}"
+            print(mascarar_nis_no_texto(linha, nis))
     print(separador)
 
 
-def main() -> None:
-    raiz = localizar_raiz_projeto()
-    carregar_env(raiz / ".env")
+@dataclass
+class DadosDebitos:
+    """Tudo o que a leitura e a conciliação produzem (usado pela tela e pelo converter_tabela.py)."""
+    ni_empresa: str | None
+    arquivos_api: list[ArquivoDados]
+    total_api_esperados: int
+    arquivos_notas: list[ArquivoDados]
+    total_notas_esperados: int
+    arquivos_descartados: list[ArquivoDescartado]
+    ocorrencias: list[Ocorrencia]
+    nis_conhecidos: set[str]
+    atualizacoes_api: int = 0
+    resultado: ResultadoConciliacao = field(default_factory=ResultadoConciliacao)
+    base_api: dict[tuple[str, str], dict[str, Any]] | None = None
+    debitos_contabilidade: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
 
+
+def pastas_debitos(raiz: Path) -> tuple[Path, Path]:
+    """Pasta dos JSON da API e pasta das notas da contabilidade (variáveis do .env)."""
     pasta_api = raiz / os.getenv("CBS_PASTA_SAIDA", "CODIGO/json_api")
     pasta_notas = raiz / os.getenv("CBS_PASTA_NOTAS", "CODIGO/notas_contabilidade")
+    return pasta_api, pasta_notas
 
+
+def carregar_e_conciliar_debitos(pasta_api: Path, pasta_notas: Path) -> DadosDebitos:
+    """Lê as duas pastas, filtra o NI, consolida a API e concilia com as notas."""
     todas_ocorrencias: list[Ocorrencia] = []
     arquivos_descartados: list[ArquivoDescartado] = []
     arquivos_api_brutos: list[ArquivoDados] = []
@@ -1077,48 +1159,79 @@ def main() -> None:
     todas_ocorrencias.extend(ocorrencias_ni)
     arquivos_descartados.extend(descartados_ni)
 
-    if not arquivos_api:
-        exibir_relatorio(
-            ni_empresa=ni_empresa,
-            arquivos_api=[],
-            total_api_esperados=len(caminhos_api),
-            arquivos_notas=arquivos_notas,
-            total_notas_esperados=len(caminhos_notas),
-            arquivos_descartados=arquivos_descartados,
-            atualizacoes_api=0,
-            resultado=ResultadoConciliacao(),
-            ocorrencias=todas_ocorrencias,
-        )
-        print("[PARADA CRÍTICA] Nenhum arquivo válido da API disponível para servir de base.")
-        return
+    # NIs lidos (completo, base e niConsumidor): usados só para mascarar textos na tela.
+    nis_conhecidos: set[str] = set()
+    for arq_lido in arquivos_api_brutos + arquivos_notas_brutos:
+        for valor in (arq_lido.ni, _extrair_ni_base(arq_lido.ni), arq_lido.ni_consumidor):
+            if isinstance(valor, str) and valor.strip():
+                nis_conhecidos.add(valor.strip())
 
-    base_api, atualizacoes_api = consolidar_base_api(arquivos_api)
-    debitos_contabilidade, ocorrencias_notas_dup = consolidar_notas_contabilidade(arquivos_notas)
-    todas_ocorrencias.extend(ocorrencias_notas_dup)
-
-    oc_saldo_api, inconsistentes_api = validar_formula_saldo(base_api)
-    oc_saldo_contab, inconsistentes_contab = validar_formula_saldo(debitos_contabilidade)
-    todas_ocorrencias.extend(oc_saldo_api)
-    todas_ocorrencias.extend(oc_saldo_contab)
-
-    resultado = conciliar_debitos(
-        base_api=base_api,
-        debitos_contabilidade=debitos_contabilidade,
-        inconsistentes_api=inconsistentes_api,
-        inconsistentes_contab=inconsistentes_contab,
-    )
-
-    exibir_relatorio(
+    dados = DadosDebitos(
         ni_empresa=ni_empresa,
         arquivos_api=arquivos_api,
         total_api_esperados=len(caminhos_api),
         arquivos_notas=arquivos_notas,
         total_notas_esperados=len(caminhos_notas),
         arquivos_descartados=arquivos_descartados,
-        atualizacoes_api=atualizacoes_api,
-        resultado=resultado,
         ocorrencias=todas_ocorrencias,
+        nis_conhecidos=nis_conhecidos,
     )
+    if not arquivos_api:
+        return dados
+
+    base_api, atualizacoes_api = consolidar_base_api(arquivos_api)
+    debitos_contabilidade, ocorrencias_notas_dup = consolidar_notas_contabilidade(arquivos_notas)
+    todas_ocorrencias.extend(ocorrencias_notas_dup)
+
+    todas_ocorrencias.extend(validar_campos_cbs(base_api))
+    todas_ocorrencias.extend(validar_campos_cbs(debitos_contabilidade))
+
+    resultado = conciliar_debitos(
+        base_api=base_api,
+        debitos_contabilidade=debitos_contabilidade,
+    )
+    dados.atualizacoes_api = atualizacoes_api
+    dados.resultado = resultado
+    dados.base_api = base_api
+    dados.debitos_contabilidade = debitos_contabilidade
+    return dados
+
+
+def main() -> None:
+    exportar_csv = ler_opcao_csv(sys.argv[1:], "ler_debito.py")
+    raiz = localizar_raiz_projeto()
+    carregar_env(raiz / ".env")
+
+    dados = carregar_e_conciliar_debitos(*pastas_debitos(raiz))
+
+    exibir_relatorio(
+        ni_empresa=dados.ni_empresa,
+        arquivos_api=dados.arquivos_api,
+        total_api_esperados=dados.total_api_esperados,
+        arquivos_notas=dados.arquivos_notas,
+        total_notas_esperados=dados.total_notas_esperados,
+        arquivos_descartados=dados.arquivos_descartados,
+        atualizacoes_api=dados.atualizacoes_api,
+        resultado=dados.resultado,
+        ocorrencias=dados.ocorrencias,
+        base_api=dados.base_api,
+        nis_conhecidos=dados.nis_conhecidos,
+    )
+
+    if dados.base_api is None:
+        print("[PARADA CRÍTICA] Nenhum arquivo válido da API disponível para servir de base.")
+        if exportar_csv:
+            print("[CSV] Nada exportado: não há débitos válidos da API.")
+        return
+
+    if exportar_csv:
+        destino = escrever_csv(
+            pasta_relatorios(raiz),
+            "debitos_api",
+            COLUNAS_CSV_DEBITOS,
+            _linhas_csv_debitos(dados.arquivos_api, dados.base_api),
+        )
+        print(f"[CSV] {len(dados.base_api)} débito(s) exportado(s) para: {destino}")
 
 
 if __name__ == "__main__":

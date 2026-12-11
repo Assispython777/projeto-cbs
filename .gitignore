@@ -6,6 +6,10 @@
 # Dados fiscais e estado local
 CODIGO/json_api/
 CODIGO/json_api_creditos/
+CODIGO/relatorios/
+CODIGO/excel_debitos/
+CODIGO/excel_creditos/
+CODIGO/log_solicitacoes.csv
 CODIGO/*.json
 tiquete_cbs.json
 tiquete_cbs_creditos.json

@@ -38,39 +38,84 @@ _LOCK = Lock()
 _TOKENS_ATIVOS: set[str] = set()
 _SOLICITACOES: dict[str, dict[str, object]] = {}
 
+# MOCK_CENARIO=limite: /token e /v2/situacao respondem HTTP 429 nas primeiras
+# MOCK_LIMITE_N chamadas (padrão 2) de cada rota e depois funcionam.
+# MOCK_LIMITE_RETRY_AFTER (opcional) envia o cabeçalho Retry-After com esse valor.
+# MOCK_CENARIO=limite_post: o POST de solicitação sempre responde HTTP 429.
+# MOCK_CENARIO=limite_post_n: o POST responde HTTP 429 nas primeiras MOCK_LIMITE_N chamadas
+# (padrão 2, contando débitos e créditos juntos) e depois funciona (teste da escada 30/240 min).
+# MOCK_CENARIO=proibido_post: o POST de solicitação responde HTTP 403 (sem permissão).
+# MOCK_CENARIO=vazio: o arquivo de retorno vem com "apuracao": [] (janela sem novidades; não é erro).
+_CHAMADAS_LIMITADAS: dict[str, int] = {"token": 0, "situacao": 0, "post": 0}
 
-def _gerar_payload_debitos_mock(cnpj_base: str) -> dict[str, object]:
-    """Gera retorno compatível com o contrato oficial CBS V2 (ni 8 dígitos e pa MM/AAAA)."""
+
+def _cenario_atual() -> str:
+    return os.getenv("MOCK_CENARIO", "sucesso").strip().lower()
+
+
+def _gerar_payload_vazio_mock(cnpj_base: str, tiquete: str) -> dict[str, object]:
+    """Retorno quando nada foi incluído ou atualizado na janela da consulta: apuracao vem como lista vazia."""
     agora_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
+        "tiqueteSolicitacao": tiquete,
         "ni": cnpj_base,
+        "niConsumidor": f"{cnpj_base}000100",
+        "geradoEm": agora_iso,
+        "apuracao": [],
+    }
+
+
+def _gerar_payload_debitos_mock(cnpj_base: str, tiquete: str) -> dict[str, object]:
+    """
+    Gera retorno de débitos com DADOS INVENTADOS, na estrutura documentada (igual à de créditos):
+    raiz tiqueteSolicitacao, ni, niConsumidor, geradoEm, apuracao; apuração pa, debitos;
+    débito origem, documento, chave, emissao, registro, atualizacao, cbs.
+    Em cbs, apurado e saldoDevedor vêm sempre; excedente, inexigivel, suspenso,
+    pgtoAntecipado e extinto são omitidos quando zero, como na API real.
+
+    Atenção: valores inventados; não provam se pgtoAntecipado está dentro de extinto.
+
+    As chaves e emissões são as mesmas de exemplos/notas_exemplo.json, para o resultado
+    esperado do README não mudar: 1015 sem alteração, 1020 divergente (apurado e
+    saldoDevedor), 1030 somente na contabilidade (não vem da API).
+    """
+    agora_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "tiqueteSolicitacao": tiquete,
+        "ni": cnpj_base,
+        "niConsumidor": f"{cnpj_base}000100",
         "geradoEm": agora_iso,
         "apuracao": [
             {
                 "pa": "10/2026",
                 "debitos": [
                     {
+                        # Origem diferente de 0 e documento diferente de 55 (teste de "código - nome").
+                        # Os campos de cbs são idênticos aos da nota 1015 de exemplo.
+                        "origem": 30,
+                        "documento": 91,
                         "chave": "35261012345678000199550010000001011000001015",
                         "emissao": "2026-10-15T10:30:00Z",
+                        "registro": "2026-10-15T10:45:00Z",
+                        "atualizacao": "2026-10-20T09:00:00Z",
                         "cbs": {
                             "apurado": 250.00,
-                            "extinto": 50.00,
-                            "suspenso": 0.00,
-                            "inexigivel": 0.00,
                             "saldoDevedor": 200.00,
                             "pgtoAntecipado": 50.00,
-                            "excedente": 0.00,
+                            "extinto": 50.00,
                         },
                     },
                     {
+                        # Só apurado e saldoDevedor (teste de "ausente = 0").
+                        "origem": 0,
+                        "documento": 55,
                         "chave": "35261012345678000199550010000001021000001020",
                         "emissao": "2026-10-22T14:15:00Z",
+                        "registro": "2026-10-22T14:30:00Z",
+                        "atualizacao": "2026-10-22T14:30:00Z",
                         "cbs": {
                             "apurado": 1000.00,
-                            "extinto": 0.00,
-                            "suspenso": 100.00,
-                            "inexigivel": 0.00,
-                            "saldoDevedor": 900.00,
+                            "saldoDevedor": 1000.00,
                         },
                     },
                 ],
@@ -222,6 +267,28 @@ class MockCBSHandler(BaseHTTPRequestHandler):
 
         return True, "OK"
 
+    def _enviar_429(self) -> None:
+        extras: dict[str, str] = {}
+        retry_after = os.getenv("MOCK_LIMITE_RETRY_AFTER", "").strip()
+        if retry_after:
+            extras["Retry-After"] = retry_after
+        self._enviar_json(429, {"message": "API rate limit exceeded"}, cabecalhos_extras=extras)
+
+    def _responder_limite_se_preciso(self, rota_limitada: str, cenario: str = "limite") -> bool:
+        """No cenário informado (padrão 'limite'), devolve 429 nas primeiras N chamadas da rota."""
+        if _cenario_atual() != cenario:
+            return False
+        try:
+            limite_n = int(os.getenv("MOCK_LIMITE_N", "2"))
+        except ValueError:
+            limite_n = 2
+        with _LOCK:
+            if _CHAMADAS_LIMITADAS[rota_limitada] >= limite_n:
+                return False
+            _CHAMADAS_LIMITADAS[rota_limitada] += 1
+        self._enviar_429()
+        return True
+
     def _validar_bearer_token(self) -> bool:
         auth_header = self.headers.get("Authorization", "")
         if not auth_header.startswith("Bearer "):
@@ -276,6 +343,9 @@ class MockCBSHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_token(self) -> None:
+        if self._responder_limite_se_preciso("token"):
+            return
+
         auth_ok, motivo_auth = self._validar_basic_auth()
         if not auth_ok:
             self._enviar_json(
@@ -339,6 +409,20 @@ class MockCBSHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if _cenario_atual() == "limite_post":
+            self._enviar_429()
+            return
+
+        if self._responder_limite_se_preciso("post", "limite_post_n"):
+            return
+
+        if _cenario_atual() == "proibido_post":
+            self._enviar_json(
+                403,
+                {"codigoErro": "SEM_PERMISSAO", "mensagemErro": "Credencial sem permissão para este CNPJ."},
+            )
+            return
+
         if not (cnpj_base.isdigit() and len(cnpj_base) == 8):
             self._enviar_json(
                 400,
@@ -351,11 +435,17 @@ class MockCBSHandler(BaseHTTPRequestHandler):
 
         tiquete = f"tkt-{secrets.token_hex(8)}"
         arquivo_id = f"{tipo}-{secrets.token_hex(6)}.json"
-        cenario_forcado = os.getenv("MOCK_CENARIO", "sucesso").strip().lower()
-        if tipo == "creditos":
+        cenario_forcado = _cenario_atual()
+        if cenario_forcado in ("limite", "limite_post_n"):
+            # Depois dos 429 iniciais, o processamento segue como sucesso.
+            cenario_forcado = "sucesso"
+        if cenario_forcado == "vazio":
+            payload_retorno = _gerar_payload_vazio_mock(cnpj_base, tiquete)
+            cenario_forcado = "sucesso"  # o processamento termina normalmente; só o conteúdo é vazio
+        elif tipo == "creditos":
             payload_retorno = _gerar_payload_creditos_mock(cnpj_base, tiquete)
         else:
-            payload_retorno = _gerar_payload_debitos_mock(cnpj_base)
+            payload_retorno = _gerar_payload_debitos_mock(cnpj_base, tiquete)
 
         with _LOCK:
             _SOLICITACOES[tiquete] = {
@@ -377,6 +467,9 @@ class MockCBSHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_situacao(self, tiquete: str) -> None:
+        if self._responder_limite_se_preciso("situacao"):
+            return
+
         if not self._validar_bearer_token():
             self._enviar_json(
                 401,
@@ -515,4 +608,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main()

@@ -1,0 +1,39 @@
+OK     | T1 nº linhas Dados = nº débitos | esperado: 2 | obtido: 2
+OK     | T1 apurado/saldoDevedor numéricos | esperado: {('n','n')} | obtido: {('n', 'n')}
+OK     | T1 chave texto, >=44, igual ao JSON | esperado: texto, 44, iguais | obtido: {'s'}, [44], iguais=True
+OK     | T1 formato moeda / data | esperado: #,##0.00 / dd/mm/yyyy hh:mm:ss | obtido: #,##0.00 / dd/mm/yyyy hh:mm:ss
+OK     | T1 abas e ordem | esperado: Resumo, Dados, Totais por PA, Conciliação, Ocorrências | obtido: Resumo, Dados, Totais por PA, Conciliação, Ocorrências
+OK     | T1 congelado + autofiltro | esperado: A2 + filtro | obtido: A2 + A1:T3
+OK     | T1 Resumo sem fórmulas | esperado: 0 | obtido: 0
+OK     | T2 débitos: fórmulas = soma Python | esperado: iguais | obtido: {'10/2026': ('1250', '1200')}
+OK     | T2 débitos: SUMIFS leem só a aba Dados; total com SUM | esperado: sim / sim | obtido: True / True
+OK     | T3 com notas: status por final da chave | esperado: 1015 sem alteração, 1020 divergente, 1030 somente contabilidade | obtido: {'1015': 'sem alteração', '1020': 'divergente', '1030': 'somente contabilidade'}
+OK     | T3 1020: campos divergentes e valores lado a lado | esperado: cbs.apurado, cbs.saldoDevedor | 1000 x 950 | obtido: cbs.apurado, cbs.saldoDevedor | 1000 x 950
+OK     | T3 sem notas: aba ausente + aviso na tela | esperado: sem aba, aviso, rc=0 | obtido: abas=['Resumo', 'Dados', 'Totais por PA', 'Ocorrências'], aviso=True, rc=0
+OK     | T4 nº linhas Dados = nº créditos | esperado: 4 | obtido: 4
+OK     | T2 créditos: fórmulas = soma Python | esperado: iguais | obtido: {'10/2026': ('650', '240'), '11/2026': ('80', '0')}
+OK     | T2 créditos: SUMIFS leem só a aba Dados; total com SUM | esperado: sim / sim | obtido: True / True
+OK     | T4 pendente (apurado 999) fora da soma de 10/2026 | esperado: 650 (500+150, sem 999) | obtido: 650.0
+OK     | T4 nota no topo da aba | esperado: Nota: créditos pendentes ... | obtido: Nota: créditos pendentes (sem cbs.apurad
+OK     | T4 abas créditos | esperado: Resumo, Dados, Totais por PA, Ocorrências | obtido: Resumo, Dados, Totais por PA, Ocorrências
+OK     | T4 Resumo: registros / pendências | esperado: 4 / 1 | obtido: 4 / 1
+OK     | T5 apuracao []: gera, só cabeçalho, aviso, rc=0 | esperado: Dados 1 linha; Totais só cabeçalho; aviso; rc 0/0 | obtido: Dados=(1, 1), Totais max_row=(3, 4), aviso=True, rc=0/0
+OK     | T6 =, @, + gravados como texto | esperado: todos data_type 's'; nenhum <f> na aba Dados | obtido: [('=HYPERLINK("http://x","clique")', 's'), ('+10/2026', 's'), ('@SUM(1+1)', 's'), ('+10/2026', 's')]; <f> em Dados=0
+OK     | T7 inválida repete, depois 1 | esperado: 2 avisos de opção inválida; gera débitos; rc 0 | obtido: inválidas=2, gerou=True, rc=0
+OK     | T7 opção 2 | esperado: gera créditos | obtido: True, rc=0
+OK     | T7 opção 3 | esperado: gera os dois | obtido: 2 arquivos, rc=0
+OK     | T7 opção 0 | esperado: Nada gerado, rc 0 | obtido: Opção: Nada gerado., rc=0
+OK     | T7 argumento desconhecido | esperado: rc 2 + uso | obtido: rc=2, uso=True
+OK     | T7 argumento 'TODOS' | esperado: aceito, 2 arquivos | obtido: 2, rc=0
+OK     | T8 PermissionError sem traceback | esperado: rc 1, mensagem em português, sem Traceback, sem .tmp | obtido: rc=1, msg=True, traceback=False, tmp=0
+OK     | T8 com CBS_DEBUG=1 | esperado: mostra Traceback | obtido: traceback=True
+OK     | T10 --dry-run lista os JSON e não conecta | esperado: debitos_cbs_mock.json + creditos_cbs_mock.json; rc 0 | obtido: [('debitos', 'debitos_cbs_mock.json'), ('creditos', 'creditos_cbs_mock.json')]; rc=0; conectou=False
+OK     | T10 --tipo creditos | esperado: só creditos_cbs_mock.json | obtido: [('creditos', 'creditos_cbs_mock.json')]
+OK     | T10 sem driver MySQL instalado | esperado: rc 3 + como instalar, sem conectar | obtido: rc=3, instrução=True
+OK     | T10 --tipo inválido | esperado: rc 2 | obtido: rc=2
+OK     | T9 hash dos JSON antes = depois | esperado: 8 arquivos iguais | obtido: 8 iguais
+OK     | T11 py_compile em todos os .py | esperado: 0 falhas | obtido: 0 falhas (8 arquivos)
+OK     | T11 CRLF preservado | esperado: 0 LF solto | obtido: {}
+OK     | T11 .gitignore com as 2 pastas | esperado: excel_debitos/ e excel_creditos/ | obtido: True / True
+
+37/37 OK

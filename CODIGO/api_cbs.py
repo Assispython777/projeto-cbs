@@ -1,15 +1,67 @@
 import base64
+import csv
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import errno
+from http.client import HTTPException
 import json
+import math
 import os
 from pathlib import Path
+import re
+import socket
 import sys
 import time
-from typing import Any
+import traceback
+from typing import Any, Callable, TypeVar
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
+
+T = TypeVar("T")
+
+# Ritmo das consultas e tratamento de HTTP 429 (limite de requisições).
+INTERVALO_CONSULTA_PADRAO = 60          # segundos entre consultas de situação
+INTERVALO_CONSULTA_MINIMO = 30          # piso de CBS_INTERVALO_CONSULTA
+ESPERAS_APOS_429: tuple[int, ...] = (60, 120, 240, 480, 600)  # espera progressiva (teto 600 s)
+ESPERA_MINIMA_APOS_429 = 60             # nunca tentar de novo antes disso
+TEMPO_MAXIMO_ESPERA_SEGUNDOS = 250 * 60  # a Receita informa processamento de até 240 min
+ESPERA_MAXIMA_ENTRE_CONSULTAS = 600     # teto da espera entre duas consultas, mesmo com tEASegundos alto
+HOSTS_LOCAIS = ("127.0.0.1", "localhost", "::1")
+
+# Intervalos entre solicitações (POST) e escada de espera para erro no /token e no POST.
+PAUSA_ENTRE_TIPOS_MINUTOS = 15          # modo "todos": pausa entre o POST de débitos e o de créditos
+ESPERA_ERRO_1_MINUTOS = 30              # 1º erro (HTTP 429 ou falha de conexão/timeout)
+ESPERA_ERRO_2_MINUTOS = 240             # 2º erro
+ESPERAS_ESCADA_MINUTOS: tuple[int, ...] = (ESPERA_ERRO_1_MINUTOS, ESPERA_ERRO_2_MINUTOS)
+ERROS_ATE_PARAR = len(ESPERAS_ESCADA_MINUTOS) + 1  # no 3º erro o programa para
+STATUS_SEM_REPETICAO: tuple[int, ...] = (401, 403, 404)  # credencial, permissão, URL: param na hora
+CAUSAS_SEM_REPETICAO: dict[int, str] = {
+    401: "Credencial recusada (HTTP 401): confira CBS_CLIENT_ID e CBS_CLIENT_SECRET no .env "
+         "(gerar um par novo invalida o anterior).",
+    403: "Sem permissão (HTTP 403): a credencial não tem acesso a esta API ou a este CNPJ. "
+         "Confira a autorização no Portal do Contribuinte.",
+    404: "Endereço não encontrado (HTTP 404): confira CBS_BASE_URL e CBS_TOKEN_URL no .env.",
+}
+TIPO_TODOS = "todos"                    # argumento: débitos e depois créditos
+
+# Tempo limite das chamadas HTTP (CBS_TIMEOUT). Sem a variável, o POST de solicitação usa 60 s,
+# para não cortar uma resposta lenta que já pode ter gastado cota.
+TIMEOUT_PADRAO_SEGUNDOS = 15
+TIMEOUT_POST_PADRAO_SEGUNDOS = 60
+# Falhas que acontecem ANTES de o POST sair da máquina (conexão recusada, rede ou host inalcançável).
+ERRNOS_ANTES_DE_ENVIAR = {errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH}
+WINERRORS_ANTES_DE_ENVIAR = {10061, 10051, 10065}  # Windows: recusada, rede e host inalcançáveis
+AVISO_RESULTADO_INCERTO = (
+    "a solicitação pode ter chegado à Receita e gastado cota; confira o painel/arquivos "
+    "antes de tentar de novo"
+)
+
+# Registro local das solicitações (POST): só acrescenta linhas; sem NI, CNPJ ou chave.
+ARQUIVO_LOG_SOLICITACOES = "CODIGO/log_solicitacoes.csv"
+CABECALHO_LOG_SOLICITACOES: tuple[str, ...] = ("data_hora", "tipo", "resultado", "tiquete")
+TAMANHO_TIQUETE_LOG = 8
 
 
 def localizar_raiz_projeto() -> Path:
@@ -44,8 +96,8 @@ class TipoConsulta:
     prefixo_arquivo: str
 
 
-# SUPOSIÇÃO A CONFIRMAR: a documentação de créditos só descreve o POST /v2/creditos/{cnpj}.
-# Situação e download foram assumidos iguais aos de débitos (/v2/situacao e /v2/download).
+# A documentação de créditos só descreve o POST /v2/creditos/{cnpj}. Situação e download usam os
+# mesmos endpoints de débitos (/v2/situacao e /v2/download); isso foi confirmado em teste real.
 TIPOS_CONSULTA: dict[str, TipoConsulta] = {
     "debitos": TipoConsulta(
         nome="debitos",
@@ -98,8 +150,242 @@ def _listar_campos(resp: dict[str, Any]) -> str:
     return ", ".join(sorted(resp)) or "nenhum"
 
 
+def mascarar_cnpj(cnpj: str) -> str:
+    """Mostra só o início e o fim do CNPJ (ex.: 12****78)."""
+    digitos = "".join(ch for ch in cnpj if ch.isdigit())
+    if len(digitos) < 4:
+        return "****"
+    return f"{digitos[:2]}{'*' * (len(digitos) - 4)}{digitos[-2:]}"
+
+
+def _mascarar_url(url: str) -> str:
+    """Esconde o CNPJ das URLs de solicitação antes de exibi-las."""
+    return re.sub(
+        r"(/v2/(?:debitos|creditos)/)(\d+)",
+        lambda m: f"{m.group(1)}{mascarar_cnpj(m.group(2))}",
+        url,
+    )
+
+
+def ler_retry_after(cabecalhos: Any) -> float | None:
+    """Lê o cabeçalho Retry-After (segundos ou data HTTP). None se ausente ou inválido."""
+    if cabecalhos is None:
+        return None
+    valor = cabecalhos.get("Retry-After")
+    if not valor:
+        return None
+    valor = str(valor).strip()
+    try:
+        return max(0.0, float(valor))
+    except ValueError:
+        pass
+    try:
+        data = parsedate_to_datetime(valor)
+    except (TypeError, ValueError):
+        return None
+    if data is None:
+        return None
+    if data.tzinfo is None:
+        data = data.replace(tzinfo=timezone.utc)
+    return max(0.0, (data - datetime.now(timezone.utc)).total_seconds())
+
+
+def calcular_espera_429(numero_do_429: int, retry_after: float | None) -> int:
+    """
+    Espera antes de repetir uma chamada que recebeu HTTP 429.
+    Com Retry-After: respeita o valor, mas nunca menos de 60 s.
+    Sem Retry-After: 60, 120, 240, 480 e depois 600 s (teto).
+    """
+    if retry_after is not None:
+        return max(ESPERA_MINIMA_APOS_429, math.ceil(retry_after))
+    indice = min(max(numero_do_429, 1), len(ESPERAS_APOS_429)) - 1
+    return ESPERAS_APOS_429[indice]
+
+
+def ler_intervalo_consulta() -> int:
+    """Lê CBS_INTERVALO_CONSULTA (padrão 60 s, nunca abaixo de 30 s)."""
+    bruto = os.getenv("CBS_INTERVALO_CONSULTA", "").strip()
+    if not bruto:
+        return INTERVALO_CONSULTA_PADRAO
+    try:
+        valor = int(bruto)
+    except ValueError:
+        print(
+            f"[AVISO] CBS_INTERVALO_CONSULTA inválido ('{bruto}'); "
+            f"usando {INTERVALO_CONSULTA_PADRAO} s."
+        )
+        return INTERVALO_CONSULTA_PADRAO
+    if valor < INTERVALO_CONSULTA_MINIMO:
+        print(
+            f"[AVISO] CBS_INTERVALO_CONSULTA={valor} está abaixo do mínimo; "
+            f"usando {INTERVALO_CONSULTA_MINIMO} s."
+        )
+        return INTERVALO_CONSULTA_MINIMO
+    return valor
+
+
+def ler_espera_teste(base_url: str) -> float | None:
+    """
+    Lê CBS_ESPERA_TESTE (segundos reais de cada espera, só para testes locais).
+    É ignorada quando a API não está em 127.0.0.1/localhost, para nunca
+    acelerar chamadas à Receita.
+    """
+    bruto = os.getenv("CBS_ESPERA_TESTE", "").strip()
+    if not bruto:
+        return None
+    host = (urlparse(base_url).hostname or "").lower()
+    if host not in HOSTS_LOCAIS:
+        print("[AVISO] CBS_ESPERA_TESTE ignorada: só vale com o servidor local de teste.")
+        return None
+    try:
+        return max(0.0, float(bruto))
+    except ValueError:
+        print(f"[AVISO] CBS_ESPERA_TESTE inválida ('{bruto}'); ignorada.")
+        return None
+
+
+def descrever_local_erro(exc: BaseException) -> list[str]:
+    """Linhas curtas para ler o erro: onde ele foi levantado (arquivo, linha, função) e a causa original."""
+    linhas: list[str] = []
+    quadros = traceback.extract_tb(exc.__traceback__)
+    if quadros:
+        ultimo = quadros[-1]
+        linhas.append(f"[ONDE]  {Path(ultimo.filename).name}, linha {ultimo.lineno}, em {ultimo.name}()")
+    causa = exc.__cause__
+    if causa is not None:
+        linhas.append(f"[CAUSA] {type(causa).__name__}: {causa}")
+    return linhas
+
+
+def modo_depuracao() -> bool:
+    return os.getenv("CBS_DEBUG", "").strip() == "1"
+
+
+def formatar_duracao(segundos: float) -> str:
+    total = int(max(0, segundos))
+    horas, resto = divmod(total, 3600)
+    minutos, seg = divmod(resto, 60)
+    return f"{horas:02d}:{minutos:02d}:{seg:02d}"
+
+
+def resumir_retorno(arquivo: Path, tipo: str) -> tuple[int, int] | None:
+    """Conta apurações e itens (débitos ou créditos) do arquivo de retorno; None se o formato for inesperado."""
+    try:
+        dados = json.loads(arquivo.read_bytes().decode("utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    apuracoes = dados.get("apuracao") if isinstance(dados, dict) else None
+    if not isinstance(apuracoes, list):
+        return None
+    total = 0
+    for apuracao in apuracoes:
+        itens = apuracao.get(tipo) if isinstance(apuracao, dict) else None
+        if not isinstance(itens, list):
+            return None
+        total += len(itens)
+    return len(apuracoes), total
+
+
+def informar_conteudo_retorno(painel: "Painel", arquivo: Path, config: "TipoConsulta") -> None:
+    """Mostra o que veio no arquivo e avisa, sem tratar como erro, quando o retorno está vazio."""
+    resumo = resumir_retorno(arquivo, config.nome)
+    if resumo is None:
+        painel.mensagem(
+            "      [AVISO] Não foi possível contar o conteúdo: o formato é diferente do documentado. "
+            "Confira o arquivo."
+        )
+        return
+    qtd_apuracoes, qtd_itens = resumo
+    painel.mensagem(f"      Conteúdo: {qtd_apuracoes} apuração(ões) e {qtd_itens} item(ns) de {config.rotulo}.")
+    if qtd_itens == 0:
+        painel.mensagem(
+            f"      [AVISO] RETORNO VAZIO: nenhum item de {config.rotulo} foi incluído ou atualizado na janela desta consulta.\n"
+            "      Isso NÃO é erro. Sem consulta concluída nos últimos 3 meses, a janela começa no 1º dia do mês\n"
+            "      corrente; nas consultas seguintes, vai da última consulta concluída (máximo de 8 dias).\n"
+            "      Guarde o arquivo: as próximas consultas trazem só as novidades."
+        )
+
+
+class Relogio:
+    """
+    Mede o tempo decorrido e faz as esperas.
+    No modo de teste (CBS_ESPERA_TESTE), cada espera real dura no máximo o valor
+    configurado, mas o tempo é contado como se a espera completa tivesse ocorrido.
+    """
+
+    def __init__(self, espera_teste: float | None = None) -> None:
+        self.espera_teste = espera_teste
+        self._deslocamento = 0.0
+
+    def agora(self) -> float:
+        return time.monotonic() + self._deslocamento
+
+    def dormir(self, segundos: float, ao_tique: Callable[[float], None] | None = None) -> None:
+        """Espera; com ao_tique, chama a função a cada segundo com o tempo que falta."""
+        if segundos <= 0:
+            return
+        real = segundos if self.espera_teste is None else min(segundos, self.espera_teste)
+        if ao_tique is None or real <= 0:
+            time.sleep(real)
+        else:
+            fator = segundos / real  # no modo de teste, mostra a espera completa encurtada
+            fim = time.monotonic() + real
+            while (restante := fim - time.monotonic()) > 0:
+                ao_tique(restante * fator)
+                time.sleep(min(1.0, restante))
+        if self.espera_teste is not None:
+            self._deslocamento += segundos - real
+
+
+class Painel:
+    """Escreve as etapas no terminal; a linha da etapa 4 é atualizada no lugar."""
+
+    def __init__(self) -> None:
+        self.dinamico = sys.stdout.isatty()
+        self._linha_aberta = False
+        self._largura = 0
+
+    def atualizar(self, texto: str) -> None:
+        if not self.dinamico:
+            print(texto, flush=True)
+            return
+        print("\r" + texto.ljust(self._largura), end="", flush=True)
+        self._largura = len(texto)
+        self._linha_aberta = True
+
+    def mensagem(self, texto: str) -> None:
+        self.fechar()
+        print(texto, flush=True)
+
+    def fechar(self) -> None:
+        if self._linha_aberta:
+            print(flush=True)
+            self._linha_aberta = False
+            self._largura = 0
+
+
 class ErroApiCBS(Exception):
     """Erro base de comunicação ou contrato com a API da CBS."""
+
+    def __init__(self, mensagem: str = "", status_http: int | None = None) -> None:
+        super().__init__(mensagem)
+        self.status_http = status_http
+
+
+class ErroConexaoCBS(ErroApiCBS):
+    """Falha de conexão ou tempo esgotado na rede (conta como erro na escada de espera)."""
+
+
+class ErroResultadoIncertoCBS(ErroApiCBS):
+    """POST falhou depois de enviado (ou sem como saber): não repete, pode ter gastado cota."""
+
+
+class ErroSemRepeticaoCBS(ErroApiCBS):
+    """HTTP 401, 403 ou 404 no /token ou no POST: não repete, para na hora explicando a causa."""
+
+
+class ErroEscadaEsgotadaCBS(ErroApiCBS):
+    """3º erro seguido (HTTP 429 ou conexão) no /token ou no POST: o programa para."""
 
 
 class ErroAutenticacaoCBS(ErroApiCBS):
@@ -115,7 +401,19 @@ class ErroTiqueteInvalidoCBS(ErroApiCBS):
 
 
 class SolicitacaoCanceladaPeloUsuarioCBS(ErroApiCBS):
-    """Nova solicitação POST cancelada pelo usuário antes do consumo da cota diária."""
+    """Nova solicitação POST cancelada pelo usuário antes do consumo da cota."""
+
+
+class ErroLimiteRequisicoesCBS(ErroApiCBS):
+    """A API respondeu HTTP 429 (limite de requisições excedido)."""
+
+    def __init__(self, mensagem: str, retry_after: float | None = None) -> None:
+        super().__init__(mensagem)
+        self.retry_after = retry_after
+
+
+class ErroTempoEsgotadoCBS(ErroApiCBS):
+    """Tempo máximo de espera atingido; o tíquete continua salvo para retomada."""
 
 
 @dataclass(frozen=True)
@@ -148,7 +446,7 @@ class EstadoTiquete:
 
 
 class RepositorioTiquete:
-    """Persiste o tíquete em disco para evitar gasto duplicado da cota diária."""
+    """Persiste o tíquete em disco para evitar gasto duplicado da cota."""
 
     SITUACOES_TERMINAIS: tuple[str, ...] = ("BAIXADO", "ERRO", "EXPIRADA", "INVALIDO")
 
@@ -206,13 +504,15 @@ class ClienteApiCBS:
         client_id: str,
         client_secret: str,
         token_url: str | None = None,
-        timeout: int = 15,
+        timeout: int = TIMEOUT_PADRAO_SEGUNDOS,
+        timeout_post: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token_url = (token_url or f"{self.base_url}/token").rstrip("/")
         self.client_id = client_id
         self.client_secret = client_secret
         self.timeout = timeout
+        self.timeout_post = timeout_post or timeout
         self._token_atual: TokenAcesso | None = None
 
     @classmethod
@@ -222,7 +522,9 @@ class ClienteApiCBS:
         token_url = os.getenv("CBS_TOKEN_URL", "").strip() or None
         client_id = os.getenv("CBS_CLIENT_ID", "").strip()
         client_secret = os.getenv("CBS_CLIENT_SECRET", "").strip()
-        timeout = int(os.getenv("CBS_TIMEOUT", "15"))
+        timeout_bruto = os.getenv("CBS_TIMEOUT", "").strip()
+        timeout = int(timeout_bruto) if timeout_bruto else TIMEOUT_PADRAO_SEGUNDOS
+        timeout_post = int(timeout_bruto) if timeout_bruto else TIMEOUT_POST_PADRAO_SEGUNDOS
 
         faltantes = [
             nome
@@ -244,6 +546,7 @@ class ClienteApiCBS:
             client_secret=client_secret,
             token_url=token_url,
             timeout=timeout,
+            timeout_post=timeout_post,
         )
 
     def _montar_basic_auth(self) -> str:
@@ -268,16 +571,23 @@ class ClienteApiCBS:
                 dados = json.loads(resposta.read().decode("utf-8"))
         except HTTPError as exc:
             detalhe = _resumir_corpo_erro(exc.read().decode("utf-8", errors="replace"))
+            if exc.code == 429:
+                raise ErroLimiteRequisicoesCBS(
+                    f"Limite de requisições (HTTP 429) em POST {self.token_url}: {detalhe}",
+                    retry_after=ler_retry_after(exc.headers),
+                ) from exc
             if exc.code in (400, 401):
                 raise ErroAutenticacaoCBS(
-                    f"Autenticação recusada (HTTP {exc.code}) em {self.token_url}: {detalhe}"
+                    f"Autenticação recusada (HTTP {exc.code}) em {self.token_url}: {detalhe}",
+                    status_http=exc.code,
                 ) from exc
             raise ErroApiCBS(
-                f"Erro HTTP {exc.code} ao solicitar token em {self.token_url}: {detalhe}"
+                f"Erro HTTP {exc.code} ao solicitar token em {self.token_url}: {detalhe}",
+                status_http=exc.code,
             ) from exc
-        except URLError as exc:
-            raise ErroApiCBS(
-                f"Falha de conexão com {self.token_url}: {exc.reason}"
+        except (URLError, TimeoutError, ConnectionError) as exc:
+            raise ErroConexaoCBS(
+                f"Falha de conexão com {self.token_url}: {getattr(exc, 'reason', exc)}"
             ) from exc
         except json.JSONDecodeError as exc:
             raise ErroApiCBS(
@@ -309,8 +619,12 @@ class ClienteApiCBS:
         caminho: str,
         payload_json: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Executa chamada com Bearer token e renova automaticamente 1x se receber HTTP 401."""
+        """
+        Executa chamada com Bearer token. Reutiliza o token em cache e só pede outro
+        se ele estiver perto de expirar ou se vier HTTP 401 (renova 1x).
+        """
         url = f"{self.base_url}{caminho}"
+        url_exibicao = _mascarar_url(url)
         dados_bytes = (
             json.dumps(payload_json, ensure_ascii=False).encode("utf-8")
             if payload_json is not None
@@ -327,33 +641,54 @@ class ClienteApiCBS:
                 cabecalhos["Content-Type"] = "application/json; charset=utf-8"
 
             req = Request(url, data=dados_bytes, headers=cabecalhos, method=metodo)
+            tempo_limite = self.timeout_post if metodo == "POST" else self.timeout
             try:
-                with urlopen(req, timeout=self.timeout) as resp:
+                with urlopen(req, timeout=tempo_limite) as resp:
                     corpo_resp = resp.read().decode("utf-8")
                     return json.loads(corpo_resp) if corpo_resp.strip() else {}
             except HTTPError as exc:
                 detalhe = _resumir_corpo_erro(exc.read().decode("utf-8", errors="replace"))
+                if exc.code == 429:
+                    raise ErroLimiteRequisicoesCBS(
+                        f"Limite de requisições (HTTP 429) em {metodo} {url_exibicao}: {detalhe}",
+                        retry_after=ler_retry_after(exc.headers),
+                    ) from exc
                 if exc.code == 401 and tentativa == 0:
                     continue
                 if exc.code == 401:
                     raise ErroAutenticacaoCBS(
-                        f"Acesso não autorizado (HTTP 401) em {url}: {detalhe}"
+                        f"Acesso não autorizado (HTTP 401) em {url_exibicao}: {detalhe}",
+                        status_http=401,
                     ) from exc
                 if exc.code == 404 and (
                     caminho.startswith("/v2/situacao/") or caminho.startswith("/v2/download/")
                 ):
                     raise ErroTiqueteInvalidoCBS(
-                        f"Tíquete inexistente na API (HTTP 404) em {url}: {detalhe}"
+                        f"Tíquete inexistente na API (HTTP 404) em {url_exibicao}: {detalhe}"
                     ) from exc
                 raise ErroApiCBS(
-                    f"Erro HTTP {exc.code} em {metodo} {url}: {detalhe}"
+                    f"Erro HTTP {exc.code} em {metodo} {url_exibicao}: {detalhe}",
+                    status_http=exc.code,
                 ) from exc
-            except URLError as exc:
-                raise ErroApiCBS(f"Falha de conexão com {url}: {exc.reason}") from exc
+            except (URLError, TimeoutError, ConnectionError) as exc:
+                if metodo == "POST" and not _falhou_antes_de_enviar(exc):
+                    raise ErroResultadoIncertoCBS(
+                        f"Falha depois de enviar o POST para {url_exibicao} "
+                        f"({getattr(exc, 'reason', exc)!r}): {AVISO_RESULTADO_INCERTO}."
+                    ) from exc
+                raise ErroConexaoCBS(
+                    f"Falha de conexão com {url_exibicao}: {getattr(exc, 'reason', exc)}"
+                ) from exc
+            except HTTPException as exc:
+                if metodo == "POST":
+                    raise ErroResultadoIncertoCBS(
+                        f"Resposta incompleta do POST para {url_exibicao} ({exc!r}): {AVISO_RESULTADO_INCERTO}."
+                    ) from exc
+                raise
             except json.JSONDecodeError as exc:
-                raise ErroApiCBS(f"Resposta inválida (não JSON) de {url}: {exc}") from exc
+                raise ErroApiCBS(f"Resposta inválida (não JSON) de {url_exibicao}: {exc}") from exc
 
-        raise ErroApiCBS(f"Falha inesperada após renovação de token em {url}.")
+        raise ErroApiCBS(f"Falha inesperada após renovação de token em {url_exibicao}.")
 
     def solicitar_debitos(self, cnpj_base: str) -> EstadoTiquete:
         """Etapa 4.1: Solicita a geração assíncrona dos débitos de CBS (POST /v2/debitos/{cnpj})."""
@@ -364,7 +699,9 @@ class ClienteApiCBS:
         obter_tipo_consulta(tipo)
         cnpj_limpo = "".join(ch for ch in cnpj_base if ch.isdigit())
         if len(cnpj_limpo) != 8:
-            raise ValueError(f"CBS_CNPJ_BASE deve ter 8 dígitos numéricos (recebido: '{cnpj_base}').")
+            raise ValueError(
+                f"CBS_CNPJ_BASE deve ter 8 dígitos numéricos (recebido: {len(cnpj_limpo)} dígito(s))."
+            )
 
         # A documentação exige o corpo {"urlRetorno": ""} (string vazia quando não há webhook).
         resp = self._requisicao_autenticada(
@@ -428,6 +765,11 @@ class ClienteApiCBS:
                 conteudo_bytes = resp.read()
         except HTTPError as exc:
             detalhe = _resumir_corpo_erro(exc.read().decode("utf-8", errors="replace"))
+            if exc.code == 429:
+                raise ErroLimiteRequisicoesCBS(
+                    f"Limite de requisições (HTTP 429) ao baixar a urlAssinada: {detalhe}",
+                    retry_after=ler_retry_after(exc.headers),
+                ) from exc
             raise ErroApiCBS(
                 f"Falha ao baixar arquivo da urlAssinada (HTTP {exc.code}): {detalhe}"
             ) from exc
@@ -444,17 +786,25 @@ class ClienteApiCBS:
         temporario = destino.with_suffix(".json.tmp")
         temporario.write_bytes(conteudo_bytes)
         temporario.replace(destino)
+
+        # Confere o arquivo gravado antes de o tíquete poder ser marcado como BAIXADO.
+        try:
+            json.loads(destino.read_bytes().decode("utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ErroApiCBS(f"Arquivo gravado em '{destino}' não pôde ser relido como JSON: {exc}") from exc
         return destino
 
 
 def _confirmar_consumo_cota_post(cnpj_base: str, tipo: str = TIPO_PADRAO) -> bool:
-    """Solicita confirmação explícita antes de disparar um novo POST que gasta cota diária."""
+    """Solicita confirmação explícita antes de disparar um novo POST que gasta cota."""
     config = obter_tipo_consulta(tipo)
-    # SUPOSIÇÃO A CONFIRMAR: limite de 4 por credencial e por API, com créditos contando como API própria.
+    # Documentação: limite de 4 chamadas por credencial e por API; o período da cota não é informado.
+    # SUPOSIÇÃO A CONFIRMAR: créditos contam como uma API própria.
     print(
         f"\n[AVISO DE COTA] Esta operação enviará um novo POST de {config.rotulo.upper()} "
-        f"(/v2/{tipo}/{cnpj_base}) e gastará 1 das 4 solicitações diárias permitidas pela "
-        f"Receita Federal para a API de {config.rotulo} (limite por credencial e por API)."
+        f"(/v2/{tipo}/{mascarar_cnpj(cnpj_base)}) e gastará 1 das 4 solicitações permitidas pela "
+        f"Receita Federal para a API de {config.rotulo} (limite por credencial e por API; "
+        "a documentação não informa o período da cota)."
     )
     try:
         resposta = input("Deseja confirmar e gastar 1 solicitação agora? [s/N]: ").strip().lower()
@@ -464,21 +814,186 @@ def _confirmar_consumo_cota_post(cnpj_base: str, tipo: str = TIPO_PADRAO) -> boo
     return resposta in ("s", "sim")
 
 
+def _executar_com_espera_429(
+    acao: Callable[[], T],
+    descricao: str,
+    relogio: Relogio,
+    prazo_final: float,
+    painel: Painel,
+) -> T:
+    """
+    Executa a chamada; em HTTP 429 espera (Retry-After ou 60/120/240/480/600 s)
+    e tenta de novo, sem encerrar o programa. Respeita o tempo máximo total.
+    Não deve ser usada no POST de solicitação.
+    """
+    numero_do_429 = 0
+    while True:
+        try:
+            return acao()
+        except ErroLimiteRequisicoesCBS as exc:
+            numero_do_429 += 1
+            espera = calcular_espera_429(numero_do_429, exc.retry_after)
+            if relogio.agora() + espera > prazo_final:
+                raise ErroTempoEsgotadoCBS(
+                    f"Tempo máximo de espera atingido durante {descricao} "
+                    f"(último erro: {exc})."
+                ) from exc
+            origem_espera = "Retry-After" if exc.retry_after is not None else "espera progressiva"
+            painel.mensagem(
+                f"      [LIMITE DA API] HTTP 429 em {descricao}. "
+                f"Nova tentativa em {espera} s ({origem_espera}, aviso nº {numero_do_429})."
+            )
+            relogio.dormir(espera)
+
+
+def esperar_com_contagem(relogio: Relogio, painel: Painel, segundos: float, motivo: str) -> None:
+    """Espera mostrando a contagem regressiva no painel. Ctrl+C interrompe (KeyboardInterrupt)."""
+    previsto = datetime.now() + timedelta(seconds=segundos)
+    painel.mensagem(
+        f"      Aguardando {formatar_duracao(segundos)} para {motivo} "
+        f"(previsto para {previsto:%d/%m/%Y %H:%M:%S}, hora local). Ctrl+C encerra."
+    )
+    ao_tique = None
+    if painel.dinamico:
+        def ao_tique(restante: float) -> None:
+            painel.atualizar(f"      Faltam {formatar_duracao(restante)} para {motivo}")
+    relogio.dormir(segundos, ao_tique)
+    painel.fechar()
+
+
+def _falhou_antes_de_enviar(exc: BaseException) -> bool:
+    """
+    True só quando a falha foi na conexão, antes de o pedido sair da máquina:
+    conexão recusada, DNS ou rede/host inalcançável. Timeout, conexão cortada ou
+    resposta perdida contam como "depois de enviar" (ou sem como ter certeza).
+    """
+    if not isinstance(exc, URLError) or isinstance(exc, HTTPError):
+        return False
+    causa = exc.reason
+    if isinstance(causa, (ConnectionRefusedError, socket.gaierror)):
+        return True
+    if isinstance(causa, OSError) and not isinstance(causa, TimeoutError):
+        return causa.errno in ERRNOS_ANTES_DE_ENVIAR or getattr(causa, "winerror", None) in WINERRORS_ANTES_DE_ENVIAR
+    return False
+
+
+def classificar_resultado(exc: BaseException) -> str:
+    """Resultado para o registro: 429, erro_conexao, erro_incerto, 401/403/404 ou erro_outro."""
+    if isinstance(exc, ErroLimiteRequisicoesCBS):
+        return "429"
+    if isinstance(exc, ErroResultadoIncertoCBS):
+        return "erro_incerto"
+    if isinstance(exc, ErroConexaoCBS):
+        return "erro_conexao"
+    status = getattr(exc, "status_http", None)
+    if status in STATUS_SEM_REPETICAO:
+        return str(status)
+    return "erro_outro"
+
+
+def _executar_com_escada(
+    acao: Callable[[], T],
+    descricao: str,
+    relogio: Relogio,
+    painel: Painel,
+    registrar: Callable[[str], None] | None = None,
+) -> T:
+    """
+    Usada no /token e no POST de solicitação.
+    HTTP 429 ou falha de conexão: 1º erro espera 30 min, 2º espera 240 min,
+    3º para com mensagem dizendo quando tentar de novo. No POST, só repete a falha de
+    conexão de antes do envio; depois do envio (ou na dúvida) para com "erro_incerto".
+    HTTP 401, 403 e 404 param na hora, explicando a causa. Outros erros também param (sem repetir).
+    """
+    erros = 0
+    while True:
+        try:
+            return acao()
+        except ErroApiCBS as exc:
+            resultado = classificar_resultado(exc)
+            if registrar is not None:
+                registrar(resultado)
+            status = exc.status_http
+            if status in STATUS_SEM_REPETICAO:
+                raise ErroSemRepeticaoCBS(
+                    f"{CAUSAS_SEM_REPETICAO[status]} Não foi repetido. Detalhe: {exc}",
+                    status_http=status,
+                ) from exc
+            if resultado not in ("429", "erro_conexao"):
+                raise
+            erros += 1
+            if erros >= ERROS_ATE_PARAR:
+                quando = datetime.now() + timedelta(minutes=ESPERA_ERRO_2_MINUTOS)
+                raise ErroEscadaEsgotadaCBS(
+                    f"{descricao}: {erros} erros seguidos (último: {exc}). O programa parou para não "
+                    f"insistir. Tente de novo a partir de {quando:%d/%m/%Y} às {quando:%H:%M} "
+                    "(hora local), rodando o mesmo comando."
+                ) from exc
+            minutos = ESPERAS_ESCADA_MINUTOS[erros - 1]
+            segundos = minutos * 60
+            retry_after = getattr(exc, "retry_after", None)
+            if retry_after is not None:
+                segundos = max(segundos, math.ceil(retry_after))
+            motivo = "HTTP 429 (limite de requisições)" if resultado == "429" else "falha de conexão"
+            painel.mensagem(
+                f"      [ESPERA] Erro {erros} de {ERROS_ATE_PARAR} em {descricao}: {motivo}. "
+                f"Nova tentativa em {minutos} min."
+            )
+            esperar_com_contagem(relogio, painel, segundos, f"tentar de novo: {descricao}")
+
+
+def caminho_log_solicitacoes(raiz: Path) -> Path:
+    return raiz / (os.getenv("CBS_LOG_SOLICITACOES", "").strip() or ARQUIVO_LOG_SOLICITACOES)
+
+
+def registrar_solicitacao(
+    caminho: Path | None, tipo: str, resultado: str, tiquete: str, painel: Painel
+) -> None:
+    """Acrescenta uma linha ao registro local. Falha ao gravar só gera aviso: o programa segue."""
+    if caminho is None:
+        return
+    resumo = (tiquete or "").strip()[:TAMANHO_TIQUETE_LOG]
+    if resumo[:1] in ("=", "+", "-", "@"):
+        resumo = "'" + resumo  # não deixa o Excel ler o texto como fórmula
+    try:
+        novo = not caminho.exists() or caminho.stat().st_size == 0
+        caminho.parent.mkdir(parents=True, exist_ok=True)
+        with caminho.open("a", encoding="utf-8-sig", newline="") as arquivo:
+            escritor = csv.writer(arquivo, delimiter=";", lineterminator="\r\n")
+            if novo:
+                escritor.writerow(CABECALHO_LOG_SOLICITACOES)
+            escritor.writerow([datetime.now().strftime("%d/%m/%Y %H:%M:%S"), tipo, resultado, resumo])
+    except OSError as exc:
+        painel.mensagem(
+            f"      [AVISO] Não foi possível gravar o registro em {caminho.name} "
+            f"({exc.strerror or exc}). O programa continua."
+        )
+
+
 def executar_fluxo_extracao(
     cliente: ClienteApiCBS,
     cnpj_base: str,
     repo_tiquete: RepositorioTiquete,
     pasta_saida: Path,
-    max_tentativas_polling: int = 30,
+    max_tentativas_polling: int | None = None,
     auto_confirmar: bool = False,
     tipo: str = TIPO_PADRAO,
+    intervalo_consulta: int = INTERVALO_CONSULTA_PADRAO,
+    tempo_maximo_segundos: int = TEMPO_MAXIMO_ESPERA_SEGUNDOS,
+    relogio: Relogio | None = None,
+    caminho_log: Path | None = None,
 ) -> Path:
     """
-    Orquestra o fluxo completo:
-    1. Autentica e obtém Bearer token.
-    2. Retoma tíquete ativo existente (sem gastar cota) OU pede confirmação antes de novo POST.
-    3. Faz polling respeitando tEASegundos até CONCLUIDA (ou marca INVALIDO em HTTP 404).
-    4. Obtém urlAssinada e baixa o arquivo JSON sem Bearer token.
+    Orquestra o fluxo completo em 5 etapas:
+    1. Autentica (token reutilizado; renova só perto de expirar ou em HTTP 401).
+    2. Retoma o tíquete salvo (sem gastar cota) OU pede confirmação e faz o POST.
+    3. Consulta a situação.
+    4. Aguarda o processamento, consultando no intervalo mínimo configurado.
+    5. Obtém a urlAssinada, baixa e grava o JSON.
+    /token e POST: HTTP 429 ou falha de conexão seguem a escada (30 min, 240 min, para).
+    HTTP 401/403/404 no /token ou no POST: para na hora, explicando a causa.
+    HTTP 429 na situação ou no download: espera progressiva (60 s em diante), como antes.
+    O tempo máximo de espera conta a partir do tíquete recebido.
     """
     config = obter_tipo_consulta(tipo)
     if repo_tiquete.tipo != tipo:
@@ -486,57 +1001,121 @@ def executar_fluxo_extracao(
             f"Repositório de tíquete de '{repo_tiquete.tipo}' não pode ser usado para '{tipo}'."
         )
 
-    token = cliente.obter_token()
-    print(f"[1/4] Token autenticado      : {token.token_type} {token.mascarado()}")
+    relogio = relogio or Relogio()
+    painel = Painel()
+
+    painel.mensagem("[1/5] Autenticando")
+    token = _executar_com_escada(cliente.obter_token, "autenticação (/token)", relogio, painel)
+    painel.mensagem(f"      Autenticado (token {token.token_type}, válido por {token.expires_in} s).")
 
     estado = repo_tiquete.carregar_ativo(cnpj_base)
     if estado is not None:
-        print(
-            f"[2/4] Tíquete retomado       : {estado.tiquete_solicitacao} "
-            f"(situação anterior: {estado.situacao} — sem gasto de cota)"
+        painel.mensagem(
+            f"[2/5] Retomando tíquete salvo: {estado.tiquete_solicitacao} "
+            f"(situação anterior: {estado.situacao}; sem gastar cota)"
         )
     else:
         if not auto_confirmar and not _confirmar_consumo_cota_post(cnpj_base, tipo):
             raise SolicitacaoCanceladaPeloUsuarioCBS(
                 "Solicitação cancelada pelo usuário. Nenhuma requisição POST foi enviada e a cota foi preservada."
             )
-        estado = cliente.solicitar(cnpj_base, tipo)
-        repo_tiquete.salvar(estado)
-        print(
-            f"[2/4] Nova solicitação criada: {estado.tiquete_solicitacao} "
-            f"(salvo em {repo_tiquete.caminho.name})"
+        painel.mensagem(f"[2/5] Solicitando {config.rotulo}")
+
+        def registrar(resultado: str, tiquete: str = "") -> None:
+            registrar_solicitacao(caminho_log, tipo, resultado, tiquete, painel)
+
+        estado = _executar_com_escada(
+            lambda: cliente.solicitar(cnpj_base, tipo),
+            f"solicitação de {config.rotulo} (POST)",
+            relogio,
+            painel,
+            registrar,
         )
+        # O tíquete vai para o disco ANTES de qualquer espera ou consulta de situação.
+        repo_tiquete.salvar(estado)
+        painel.mensagem(
+            f"      Tíquete {estado.tiquete_solicitacao} salvo em {repo_tiquete.caminho.name}."
+        )
+        registrar("aceita", estado.tiquete_solicitacao)
+
+    inicio = relogio.agora()
+    prazo_final = inicio + tempo_maximo_segundos
+
+    painel.mensagem(
+        f"[3/5] Consultando situação (intervalo mínimo {intervalo_consulta} s; "
+        f"espera máxima {tempo_maximo_segundos // 60} min)"
+    )
 
     try:
-        for tentativa in range(1, max_tentativas_polling + 1):
-            resp_sit = cliente.consultar_situacao(estado.tiquete_solicitacao)
+        tentativa = 0
+        while True:
+            tentativa += 1
+            resp_sit = _executar_com_espera_429(
+                lambda: cliente.consultar_situacao(estado.tiquete_solicitacao),
+                "consulta de situação",
+                relogio,
+                prazo_final,
+                painel,
+            )
             situacao = str(resp_sit.get("situacao", "")).upper()
             estado.situacao = situacao
+            tea = resp_sit.get("tEASegundos")
+            if isinstance(tea, (int, float)) and not isinstance(tea, bool) and tea > 0:
+                estado.tea_segundos = int(tea)
             repo_tiquete.salvar(estado)
-
-            print(f"[3/4] Polling #{tentativa:02d}           : situação = {situacao}")
+            decorrido = formatar_duracao(relogio.agora() - inicio)
 
             if situacao == "CONCLUIDA":
+                painel.atualizar(
+                    f"[4/5] Aguardando processamento | tentativa {tentativa} | "
+                    f"decorrido {decorrido} | situação CONCLUIDA"
+                )
+                painel.fechar()
                 break
 
             if situacao in ("ERRO", "EXPIRADA"):
+                painel.fechar()
                 cod = resp_sit.get("codigoErro", "DESCONHECIDO")
-                msg = resp_sit.get("mensagemErro", "Sem detalhes.")
+                msg = resp_sit.get("mensagemErro") or resp_sit.get("message") or "Sem detalhes."
                 raise ErroProcessamentoCBS(
                     f"Solicitação encerrada com {situacao} ({cod}): {msg}"
                 )
 
-            espera = resp_sit.get("tEASegundos", estado.tea_segundos)
-            segundos = max(1, int(espera)) if isinstance(espera, (int, float)) else estado.tea_segundos
-            time.sleep(segundos)
-        else:
-            raise ErroApiCBS(
-                f"Limite de {max_tentativas_polling} consultas atingido; "
-                f"tíquete '{estado.tiquete_solicitacao}' continua salvo para retomada posterior."
-            )
+            if situacao not in ("PENDENTE", "EM_PROCESSAMENTO"):
+                painel.mensagem(
+                    f"      [AVISO] Situação não documentada '{situacao or 'vazia'}'; "
+                    "continuando a aguardar."
+                )
 
-        url_assinada = cliente.obter_url_download(estado.tiquete_solicitacao)
+            if max_tentativas_polling is not None and tentativa >= max_tentativas_polling:
+                painel.fechar()
+                raise ErroApiCBS(
+                    f"Limite de {max_tentativas_polling} consultas atingido; "
+                    f"tíquete '{estado.tiquete_solicitacao}' continua salvo para retomada posterior."
+                )
+
+            espera = min(max(intervalo_consulta, estado.tea_segundos), ESPERA_MAXIMA_ENTRE_CONSULTAS)
+            if relogio.agora() + espera > prazo_final:
+                painel.fechar()
+                raise ErroTempoEsgotadoCBS(
+                    f"Tempo máximo de espera ({tempo_maximo_segundos // 60} min) atingido "
+                    f"com a situação {situacao or 'desconhecida'}."
+                )
+
+            painel.atualizar(
+                f"[4/5] Aguardando processamento | tentativa {tentativa} | "
+                f"decorrido {decorrido} | situação {situacao or '?'} | "
+                f"próxima consulta em {espera} s"
+            )
+            relogio.dormir(espera)
+
+        def baixar() -> Path:
+            url_assinada = cliente.obter_url_download(estado.tiquete_solicitacao)
+            return cliente.baixar_arquivo_assinado(url_assinada, pasta_saida, config.prefixo_arquivo)
+
+        arquivo_salvo = _executar_com_espera_429(baixar, "download", relogio, prazo_final, painel)
     except ErroTiqueteInvalidoCBS:
+        painel.fechar()
         estado.situacao = "INVALIDO"
         repo_tiquete.salvar(estado)
         print(
@@ -545,15 +1124,13 @@ def executar_fluxo_extracao(
         )
         raise
 
-    arquivo_salvo = cliente.baixar_arquivo_assinado(
-        url_assinada, pasta_saida, config.prefixo_arquivo
-    )
-
+    # Só chega aqui com o arquivo gravado e relido como JSON válido.
     estado.situacao = "BAIXADO"
     estado.arquivo_baixado = str(arquivo_salvo)
     repo_tiquete.salvar(estado)
 
-    print(f"[4/4] Arquivo JSON baixado   : {arquivo_salvo}")
+    painel.mensagem(f"[5/5] Arquivo baixado e salvo com sucesso: {arquivo_salvo}")
+    informar_conteudo_retorno(painel, arquivo_salvo, config)
     return arquivo_salvo
 
 
@@ -566,29 +1143,50 @@ def ler_tipo_consulta(argumentos: list[str]) -> str:
     return obter_tipo_consulta(argumentos[0]).nome
 
 
+def ler_tipos_consulta(argumentos: list[str]) -> list[str]:
+    """Nenhum argumento = débitos; "todos" = débitos e depois créditos."""
+    if len(argumentos) == 1 and argumentos[0] == TIPO_TODOS:
+        return list(TIPOS_CONSULTA)
+    return [ler_tipo_consulta(argumentos)]
+
+
 def _pasta_configurada(raiz: Path, config: TipoConsulta) -> Path:
     valor = os.getenv(config.variavel_pasta, "").strip()
     return raiz / (valor or config.pasta_padrao)
 
 
+def _resumo_modo_todos(tipos: list[str], concluidos: list[str], falhou: str | None) -> None:
+    """No modo todos, diz o que rodou e o que faltou."""
+    if len(tipos) < 2:
+        return
+    feitos = ", ".join(TIPOS_CONSULTA[t].rotulo for t in concluidos) or "nenhum"
+    faltaram = [TIPOS_CONSULTA[t].rotulo for t in tipos if t not in concluidos]
+    texto = f"[RESUMO] Concluído: {feitos} | Faltou: {', '.join(faltaram) or 'nada'}"
+    if falhou is not None:
+        seguintes = [TIPOS_CONSULTA[t].rotulo for t in tipos[tipos.index(falhou) + 1:]]
+        texto += f" ({TIPOS_CONSULTA[falhou].rotulo} falhou"
+        texto += f"; {', '.join(seguintes)} não foi solicitado)" if seguintes else ")"
+    print(texto, file=sys.stderr if falhou else sys.stdout)
+
+
 def main() -> None:
     try:
-        tipo = ler_tipo_consulta(sys.argv[1:])
+        tipos = ler_tipos_consulta(sys.argv[1:])
     except ValueError as exc:
         print(f"[ERRO DE USO] {exc}", file=sys.stderr)
-        print("Uso: python CODIGO/api_cbs.py [debitos|creditos]  (padrão: debitos)", file=sys.stderr)
+        print("Uso: python CODIGO/api_cbs.py [debitos|creditos|todos]  (padrão: debitos)", file=sys.stderr)
         sys.exit(2)
-    config = TIPOS_CONSULTA[tipo]
+    modo_todos = len(tipos) > 1
 
     raiz = localizar_raiz_projeto()
     cliente = ClienteApiCBS.from_env(raiz / ".env")
     cnpj_base = os.getenv("CBS_CNPJ_BASE", "").strip()
-    pasta_saida = _pasta_configurada(raiz, config)
-    repo_tiquete = RepositorioTiquete(raiz / config.arquivo_tiquete, tipo)
+    pasta_debitos = _pasta_configurada(raiz, TIPOS_CONSULTA[TIPO_PADRAO])
 
-    if tipo != TIPO_PADRAO:
-        pasta_debitos = _pasta_configurada(raiz, TIPOS_CONSULTA[TIPO_PADRAO])
-        if pasta_saida.resolve() == pasta_debitos.resolve():
+    for tipo in tipos:
+        config = TIPOS_CONSULTA[tipo]
+        pasta_saida = _pasta_configurada(raiz, config)
+        if tipo != TIPO_PADRAO and pasta_saida.resolve() == pasta_debitos.resolve():
             print(
                 f"[ERRO DE CONFIGURAÇÃO] {config.variavel_pasta} aponta para a mesma pasta dos débitos "
                 f"({pasta_saida}). Use uma pasta separada para {config.rotulo}.",
@@ -596,21 +1194,105 @@ def main() -> None:
             )
             sys.exit(2)
 
+    rotulos = " e depois ".join(TIPOS_CONSULTA[t].rotulo for t in tipos)
     print(
-        f"Iniciando extração CBS ({config.rotulo}) | Base: {cliente.base_url} | CNPJ Base: {cnpj_base}"
+        f"Iniciando extração CBS ({rotulos}) | Base: {cliente.base_url} | "
+        f"CNPJ Base: {mascarar_cnpj(cnpj_base)}"
     )
-    try:
-        executar_fluxo_extracao(
-            cliente=cliente,
-            cnpj_base=cnpj_base,
-            repo_tiquete=repo_tiquete,
-            pasta_saida=pasta_saida,
-            tipo=tipo,
-        )
-    except SolicitacaoCanceladaPeloUsuarioCBS as exc:
-        print(f"[CANCELADO] {exc}")
-        sys.exit(0)
+    intervalo = ler_intervalo_consulta()
+    espera_teste = ler_espera_teste(cliente.base_url)
+    if espera_teste is not None:
+        print(f"[MODO TESTE] Esperas reais limitadas a {espera_teste} s (servidor local).")
+    relogio = Relogio(espera_teste)
+    caminho_log = caminho_log_solicitacoes(raiz)
+
+    repos = {t: RepositorioTiquete(raiz / TIPOS_CONSULTA[t].arquivo_tiquete, t) for t in tipos}
+    vai_solicitar = {t: repos[t].carregar_ativo(cnpj_base) is None for t in tipos}
+    if modo_todos:
+        # As duas confirmações vêm antes de começar, para a pausa não parar esperando resposta.
+        for tipo in tipos:
+            if vai_solicitar[tipo] and not _confirmar_consumo_cota_post(cnpj_base, tipo):
+                print(
+                    "[CANCELADO] Solicitação cancelada pelo usuário. Nenhuma requisição POST "
+                    "foi enviada e a cota foi preservada."
+                )
+                sys.exit(0)
+
+    concluidos: list[str] = []
+    for indice, tipo in enumerate(tipos):
+        config = TIPOS_CONSULTA[tipo]
+        repo_tiquete = repos[tipo]
+        if indice > 0 and vai_solicitar[tipos[indice - 1]] and vai_solicitar[tipo]:
+            try:
+                painel_pausa = Painel()
+                painel_pausa.mensagem(
+                    f"\n[PAUSA] {PAUSA_ENTRE_TIPOS_MINUTOS} min entre a solicitação de "
+                    f"{TIPOS_CONSULTA[tipos[indice - 1]].rotulo} e a de {config.rotulo}."
+                )
+                esperar_com_contagem(
+                    relogio, painel_pausa, PAUSA_ENTRE_TIPOS_MINUTOS * 60, f"solicitar {config.rotulo}"
+                )
+            except KeyboardInterrupt:
+                print()
+                print(f"[INTERROMPIDO] Programa encerrado durante a pausa; {config.rotulo} não foi solicitado.")
+                _resumo_modo_todos(tipos, concluidos, None)
+                sys.exit(130)
+        if modo_todos:
+            print(f"\n=== {config.rotulo.upper()} ===")
+
+        try:
+            executar_fluxo_extracao(
+                cliente=cliente,
+                cnpj_base=cnpj_base,
+                repo_tiquete=repo_tiquete,
+                pasta_saida=_pasta_configurada(raiz, config),
+                auto_confirmar=modo_todos,
+                tipo=tipo,
+                intervalo_consulta=intervalo,
+                relogio=relogio,
+                caminho_log=caminho_log,
+            )
+        except SolicitacaoCanceladaPeloUsuarioCBS as exc:
+            print(f"[CANCELADO] {exc}")
+            sys.exit(0)
+        except KeyboardInterrupt:
+            print()
+            if repo_tiquete.carregar_ativo(cnpj_base) is not None:
+                print(
+                    f"[INTERROMPIDO] Programa encerrado pelo usuário. O tíquete está salvo em "
+                    f"{repo_tiquete.caminho.name}. Rode o mesmo comando para retomar de onde parou, "
+                    "sem gastar cota."
+                )
+            else:
+                print("[INTERROMPIDO] Programa encerrado pelo usuário. Não havia tíquete pendente salvo.")
+            _resumo_modo_todos(tipos, concluidos, None)
+            sys.exit(130)
+        except ErroApiCBS as exc:
+            print(f"\n[ERRO]  {type(exc).__name__}: {exc}", file=sys.stderr)
+            for linha in descrever_local_erro(exc):
+                print(linha, file=sys.stderr)
+            if modo_depuracao():
+                print(
+                    "[DEBUG] CBS_DEBUG=1: traceback completo abaixo. Pode conter dados do contribuinte; "
+                    "não envie a terceiros sem conferir.",
+                    file=sys.stderr,
+                )
+                traceback.print_exception(exc, file=sys.stderr)
+            else:
+                print("[DICA]  Para ver o traceback completo, rode com CBS_DEBUG=1.", file=sys.stderr)
+            # ERRO, EXPIRADA e INVALIDO já marcaram o tíquete como encerrado; os demais casos o mantêm.
+            if repo_tiquete.carregar_ativo(cnpj_base) is not None:
+                print(
+                    f"[INFO] O tíquete continua salvo em {repo_tiquete.caminho.name}. "
+                    "Rode o mesmo comando para retomar sem gastar cota.",
+                    file=sys.stderr,
+                )
+            _resumo_modo_todos(tipos, concluidos, tipo)
+            sys.exit(1)
+        concluidos.append(tipo)
+
+    _resumo_modo_todos(tipos, concluidos, None)
 
 
 if __name__ == "__main__":
-    main()
+    main()

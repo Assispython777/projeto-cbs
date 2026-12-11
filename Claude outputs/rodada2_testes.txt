@@ -1,0 +1,56 @@
+RODADA 2 - testes (somente mock)
+
+== API: escada, modo todos, log ==
+Teste                                         | Esperado                                                | Obtido | Status
+T1 todos: débitos, pausa 15 min, créditos, rc 0 | rc 0; ordem certa; 2 downloads | rc 0; ordem=ok; arquivos (1, 1); 0.7 s reais | OK
+T1 log | [debitos aceita, creditos aceita] | [['debitos', 'aceita'], ['creditos', 'aceita']] | OK
+T1 duas confirmações no início | 2 avisos de cota antes de [1/5] | 2 | OK
+T2 429 1x no POST | espera 30 min (encurtada) e sucesso, rc 0 | rc 0; 'Erro 1 de 3'=True; 'Aguardando 00:30:00'=True; [5/5]=True | OK
+T2 log | [429, aceita] | ['429', 'aceita'] | OK
+T3 429 2x no POST | 30 min, depois 240 min, depois sucesso, rc 0 | rc 0; 30min@681; 240min@945; [5/5]=True | OK
+T3 log | [429, 429, aceita] | ['429', '429', 'aceita'] | OK
+T4 429 3x no POST | para; mensagem com quando tentar; rc != 0; sem traceback; sem tíquete | rc 1; '3 erros seguidos'=True; quando=08/12/2026 às 20:04; Traceback=False; tíquete=False | OK
+T4 log | [429, 429, 429] | ['429', '429', '429'] | OK
+T5 401 (segredo errado) | para na hora, cita CBS_CLIENT_ID/SECRET, sem espera | rc 1; causa=True; esperou=False | OK
+T5 404 (URL errada) | para na hora, cita CBS_BASE_URL, sem espera | rc 1; causa=True; esperou=False | OK
+T5 403 no POST | para na hora, 'Sem permissão', sem espera | rc 1; causa=True; esperou=False | OK
+T5 log | só o POST do 403 gera linha: [403] | ['403'] | OK
+Extra: falha de conexão no /token | escada 30/240 e para no 3º, rc 1 | rc 1; 'falha de conexão'=True; esperas=2; parou=True | OK
+T6 todos, débitos falha de vez | não roda créditos; diz o que rodou e o que faltou; rc 1 | rc 1; '=== CRÉDITOS'=False; resumo=[RESUMO] Concluído: nenhum | Faltou: débitos, créditos (débitos falhou; créditos não foi solicitado) | OK
+T6 log | só débitos: [429 x3] | [['debitos', '429'], ['debitos', '429'], ['debitos', '429']] | OK
+Extra: Ctrl+C na pausa (todos) | rc 130, mensagem limpa, créditos não solicitado, sem traceback | rc 130; [INTERROMPIDO] Programa encerrado durante a pausa; créditos não foi solicitado. | OK
+Extra: contagem regressiva no modo teste | tique ~1800 s, relógio avança 1800 s | 1 tique(s), 1º=1800 s, deslocamento=1799.95 | OK
+Extra: classificação do resultado | ['429','erro_conexao','403','erro_outro'] | ['429', 'erro_conexao', '403', 'erro_outro'] | OK
+T7 falha ao gravar o log | aviso e segue; rc 0 | rc 0; aviso=True | OK
+T7 log: formato | BOM, CRLF, ';', cabeçalho, 4 colunas, tíquete <= 8 | BOM=True; CRLF=True; cabeçalho=True; linhas válidas=True (14) | OK
+T7 log: sem NI/CNPJ/chave/credencial | nenhum | nenhum | OK
+T7 uma linha por solicitação | 2 (T1) +2 (T2) +3 (T3) +3 (T4) +1 (403) +3 (T6) = 14 | 14 | OK
+T7 tíquete resumido nas aceitas | 8 caracteres | [8] | OK
+
+24/24 OK
+
+== Créditos/débitos sem conta nossa, compilação, CRLF ==
+T8 cred: tela sem 'conferência' | 0 menções; resto igual | menções=0; resto igual=True | OK
+T8 cred: CSV e Excel | sem coluna de conta; iguais ao anterior | sem conta=True; CSV igual=True; Excel (menos Resumo) igual=True | OK
+T8 cred_pend: tela sem 'conferência' | 0 menções; resto igual | menções=0; resto igual=True | OK
+T8 cred_pend: CSV e Excel | sem coluna de conta; iguais ao anterior | sem conta=True; CSV igual=True; Excel (menos Resumo) igual=True | OK
+T8 cred_vazio: tela sem 'conferência' | 0 menções; resto igual | menções=0; resto igual=True | OK
+T8 cred_vazio: CSV e Excel | sem coluna de conta; iguais ao anterior | sem conta=True; CSV igual=True; Excel (menos Resumo) igual=True | OK
+T9 deb: conciliação e Totais por PA | Totais/Dados/tela/CSV iguais; Conciliação igual sem a coluna alerta_saldo | Totais=True; Dados=True; Conciliação=True (alerta_saldo antes vazio=True); tela=True; CSV=True | OK
+T9 deb_semnotas: conciliação e Totais por PA | Totais/Dados/tela/CSV iguais; Conciliação igual sem a coluna alerta_saldo | Totais=True; Dados=True; Conciliação=True (alerta_saldo antes vazio=True); tela=True; CSV=True | OK
+T9 deb_vazio: conciliação e Totais por PA | Totais/Dados/tela/CSV iguais; Conciliação igual sem a coluna alerta_saldo | Totais=True; Dados=True; Conciliação=True (alerta_saldo antes vazio=True); tela=True; CSV=True | OK
+T11 deb: menções a saldo recalculado | depois = 0 | antes=1; depois=0 | OK
+T11 deb_saldo: menções a saldo recalculado | depois = 0 | antes=6; depois=0 | OK
+T11 deb_semnotas: menções a saldo recalculado | depois = 0 | antes=0; depois=0 | OK
+T11 deb_saldo: contagem no Resumo | Ocorrências cai 1 (a de saldo) | antes=1; depois=0 | OK
+T11 deb_saldo: saldoDevedor da API exibido | saldoDevedor=123,00 aparece; 1020 divergente | 123,00 na tela=True; divergente=True | OK
+T11 código sem a fórmula | sem saldo_calculado/alerta_saldo/validar_formula_saldo | [] | OK
+T12 1015 sem alteração | [OK] | OK | OK
+T12 1020 divergente em cbs.apurado e cbs.saldoDevedor (API 1000 x 950) | [DIVERGENTE] cbs.apurado, cbs.saldoDevedor | DIVERGENTE; apurado=True; saldoDevedor=True | OK
+T12 1030 somente contabilidade | listado em Somente na Contabilidade: 1 | contagem=1; 1030 na seção=True | OK
+T10 py_compile (8 arquivos) | 0 erros | 0 | OK
+T10 CRLF preservado | 0 LF solto em todos | {} | OK
+T10 BOM mantido | .gitignore e .env.example com BOM | {'.gitignore': True, '.env.example': True} | OK
+T10 .gitignore | log_solicitacoes.csv ignorado | linha=True; git check-ignore rc=0 | OK
+
+22/22 OK

@@ -1,0 +1,1081 @@
+diff --git a/CODIGO/api_cbs.py "b/CODIGO/api_cbs.py"
+index 1f36705..8b036f5 100644
+--- a/CODIGO/api_cbs.py
++++ "b/CODIGO/api_cbs.py"	
+@@ -1,6 +1,7 @@
+ import base64
++import csv
+ from dataclasses import asdict, dataclass
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from email.utils import parsedate_to_datetime
+ import json
+ import math
+@@ -26,6 +27,27 @@ TEMPO_MAXIMO_ESPERA_SEGUNDOS = 250 * 60  # a Receita informa processamento de at
+ ESPERA_MAXIMA_ENTRE_CONSULTAS = 600     # teto da espera entre duas consultas, mesmo com tEASegundos alto
+ HOSTS_LOCAIS = ("127.0.0.1", "localhost", "::1")
+ 
++# Intervalos entre solicitações (POST) e escada de espera para erro no /token e no POST.
++PAUSA_ENTRE_TIPOS_MINUTOS = 15          # modo "todos": pausa entre o POST de débitos e o de créditos
++ESPERA_ERRO_1_MINUTOS = 30              # 1º erro (HTTP 429 ou falha de conexão/timeout)
++ESPERA_ERRO_2_MINUTOS = 240             # 2º erro
++ESPERAS_ESCADA_MINUTOS: tuple[int, ...] = (ESPERA_ERRO_1_MINUTOS, ESPERA_ERRO_2_MINUTOS)
++ERROS_ATE_PARAR = len(ESPERAS_ESCADA_MINUTOS) + 1  # no 3º erro o programa para
++STATUS_SEM_REPETICAO: tuple[int, ...] = (401, 403, 404)  # credencial, permissão, URL: param na hora
++CAUSAS_SEM_REPETICAO: dict[int, str] = {
++    401: "Credencial recusada (HTTP 401): confira CBS_CLIENT_ID e CBS_CLIENT_SECRET no .env "
++         "(gerar um par novo invalida o anterior).",
++    403: "Sem permissão (HTTP 403): a credencial não tem acesso a esta API ou a este CNPJ. "
++         "Confira a autorização no Portal do Contribuinte.",
++    404: "Endereço não encontrado (HTTP 404): confira CBS_BASE_URL e CBS_TOKEN_URL no .env.",
++}
++TIPO_TODOS = "todos"                    # argumento: débitos e depois créditos
++
++# Registro local das solicitações (POST): só acrescenta linhas; sem NI, CNPJ ou chave.
++ARQUIVO_LOG_SOLICITACOES = "CODIGO/log_solicitacoes.csv"
++CABECALHO_LOG_SOLICITACOES: tuple[str, ...] = ("data_hora", "tipo", "resultado", "tiquete")
++TAMANHO_TIQUETE_LOG = 8
++
+ 
+ def localizar_raiz_projeto() -> Path:
+     raiz_candidata = Path(__file__).resolve().parent.parent
+@@ -283,15 +305,21 @@ class Relogio:
+     def agora(self) -> float:
+         return time.monotonic() + self._deslocamento
+ 
+-    def dormir(self, segundos: float) -> None:
++    def dormir(self, segundos: float, ao_tique: Callable[[float], None] | None = None) -> None:
++        """Espera; com ao_tique, chama a função a cada segundo com o tempo que falta."""
+         if segundos <= 0:
+             return
+-        if self.espera_teste is None:
+-            time.sleep(segundos)
+-            return
+-        real = min(segundos, self.espera_teste)
+-        time.sleep(real)
+-        self._deslocamento += segundos - real
++        real = segundos if self.espera_teste is None else min(segundos, self.espera_teste)
++        if ao_tique is None or real <= 0:
++            time.sleep(real)
++        else:
++            fator = segundos / real  # no modo de teste, mostra a espera completa encurtada
++            fim = time.monotonic() + real
++            while (restante := fim - time.monotonic()) > 0:
++                ao_tique(restante * fator)
++                time.sleep(min(1.0, restante))
++        if self.espera_teste is not None:
++            self._deslocamento += segundos - real
+ 
+ 
+ class Painel:
+@@ -324,6 +352,22 @@ class Painel:
+ class ErroApiCBS(Exception):
+     """Erro base de comunicação ou contrato com a API da CBS."""
+ 
++    def __init__(self, mensagem: str = "", status_http: int | None = None) -> None:
++        super().__init__(mensagem)
++        self.status_http = status_http
++
++
++class ErroConexaoCBS(ErroApiCBS):
++    """Falha de conexão ou tempo esgotado na rede (conta como erro na escada de espera)."""
++
++
++class ErroSemRepeticaoCBS(ErroApiCBS):
++    """HTTP 401, 403 ou 404 no /token ou no POST: não repete, para na hora explicando a causa."""
++
++
++class ErroEscadaEsgotadaCBS(ErroApiCBS):
++    """3º erro seguido (HTTP 429 ou conexão) no /token ou no POST: o programa para."""
++
+ 
+ class ErroAutenticacaoCBS(ErroApiCBS):
+     """Falha na obtenção ou renovação do token OAuth2 (HTTP 400/401)."""
+@@ -349,10 +393,6 @@ class ErroLimiteRequisicoesCBS(ErroApiCBS):
+         self.retry_after = retry_after
+ 
+ 
+-class ErroLimiteSolicitacaoCBS(ErroApiCBS):
+-    """HTTP 429 no POST de solicitação: não é repetido automaticamente (pode gastar cota)."""
+-
+-
+ class ErroTempoEsgotadoCBS(ErroApiCBS):
+     """Tempo máximo de espera atingido; o tíquete continua salvo para retomada."""
+ 
+@@ -514,14 +554,16 @@ class ClienteApiCBS:
+                 ) from exc
+             if exc.code in (400, 401):
+                 raise ErroAutenticacaoCBS(
+-                    f"Autenticação recusada (HTTP {exc.code}) em {self.token_url}: {detalhe}"
++                    f"Autenticação recusada (HTTP {exc.code}) em {self.token_url}: {detalhe}",
++                    status_http=exc.code,
+                 ) from exc
+             raise ErroApiCBS(
+-                f"Erro HTTP {exc.code} ao solicitar token em {self.token_url}: {detalhe}"
++                f"Erro HTTP {exc.code} ao solicitar token em {self.token_url}: {detalhe}",
++                status_http=exc.code,
+             ) from exc
+-        except URLError as exc:
+-            raise ErroApiCBS(
+-                f"Falha de conexão com {self.token_url}: {exc.reason}"
++        except (URLError, TimeoutError, ConnectionError) as exc:
++            raise ErroConexaoCBS(
++                f"Falha de conexão com {self.token_url}: {getattr(exc, 'reason', exc)}"
+             ) from exc
+         except json.JSONDecodeError as exc:
+             raise ErroApiCBS(
+@@ -590,7 +632,8 @@ class ClienteApiCBS:
+                     continue
+                 if exc.code == 401:
+                     raise ErroAutenticacaoCBS(
+-                        f"Acesso não autorizado (HTTP 401) em {url_exibicao}: {detalhe}"
++                        f"Acesso não autorizado (HTTP 401) em {url_exibicao}: {detalhe}",
++                        status_http=401,
+                     ) from exc
+                 if exc.code == 404 and (
+                     caminho.startswith("/v2/situacao/") or caminho.startswith("/v2/download/")
+@@ -599,10 +642,13 @@ class ClienteApiCBS:
+                         f"Tíquete inexistente na API (HTTP 404) em {url_exibicao}: {detalhe}"
+                     ) from exc
+                 raise ErroApiCBS(
+-                    f"Erro HTTP {exc.code} em {metodo} {url_exibicao}: {detalhe}"
++                    f"Erro HTTP {exc.code} em {metodo} {url_exibicao}: {detalhe}",
++                    status_http=exc.code,
++                ) from exc
++            except (URLError, TimeoutError, ConnectionError) as exc:
++                raise ErroConexaoCBS(
++                    f"Falha de conexão com {url_exibicao}: {getattr(exc, 'reason', exc)}"
+                 ) from exc
+-            except URLError as exc:
+-                raise ErroApiCBS(f"Falha de conexão com {url_exibicao}: {exc.reason}") from exc
+             except json.JSONDecodeError as exc:
+                 raise ErroApiCBS(f"Resposta inválida (não JSON) de {url_exibicao}: {exc}") from exc
+ 
+@@ -764,6 +810,111 @@ def _executar_com_espera_429(
+             relogio.dormir(espera)
+ 
+ 
++def esperar_com_contagem(relogio: Relogio, painel: Painel, segundos: float, motivo: str) -> None:
++    """Espera mostrando a contagem regressiva no painel. Ctrl+C interrompe (KeyboardInterrupt)."""
++    previsto = datetime.now() + timedelta(seconds=segundos)
++    painel.mensagem(
++        f"      Aguardando {formatar_duracao(segundos)} para {motivo} "
++        f"(previsto para {previsto:%d/%m/%Y %H:%M:%S}, hora local). Ctrl+C encerra."
++    )
++    ao_tique = None
++    if painel.dinamico:
++        def ao_tique(restante: float) -> None:
++            painel.atualizar(f"      Faltam {formatar_duracao(restante)} para {motivo}")
++    relogio.dormir(segundos, ao_tique)
++    painel.fechar()
++
++
++def classificar_resultado(exc: BaseException) -> str:
++    """Resultado para o registro: 429, erro_conexao, 401/403/404 ou erro_outro."""
++    if isinstance(exc, ErroLimiteRequisicoesCBS):
++        return "429"
++    if isinstance(exc, ErroConexaoCBS):
++        return "erro_conexao"
++    status = getattr(exc, "status_http", None)
++    if status in STATUS_SEM_REPETICAO:
++        return str(status)
++    return "erro_outro"
++
++
++def _executar_com_escada(
++    acao: Callable[[], T],
++    descricao: str,
++    relogio: Relogio,
++    painel: Painel,
++    registrar: Callable[[str], None] | None = None,
++) -> T:
++    """
++    Usada no /token e no POST de solicitação.
++    HTTP 429 ou falha de conexão/timeout: 1º erro espera 30 min, 2º espera 240 min,
++    3º para com mensagem dizendo quando tentar de novo.
++    HTTP 401, 403 e 404 param na hora, explicando a causa. Outros erros também param (sem repetir).
++    """
++    erros = 0
++    while True:
++        try:
++            return acao()
++        except ErroApiCBS as exc:
++            resultado = classificar_resultado(exc)
++            if registrar is not None:
++                registrar(resultado)
++            status = exc.status_http
++            if status in STATUS_SEM_REPETICAO:
++                raise ErroSemRepeticaoCBS(
++                    f"{CAUSAS_SEM_REPETICAO[status]} Não foi repetido. Detalhe: {exc}",
++                    status_http=status,
++                ) from exc
++            if resultado not in ("429", "erro_conexao"):
++                raise
++            erros += 1
++            if erros >= ERROS_ATE_PARAR:
++                quando = datetime.now() + timedelta(minutes=ESPERA_ERRO_2_MINUTOS)
++                raise ErroEscadaEsgotadaCBS(
++                    f"{descricao}: {erros} erros seguidos (último: {exc}). O programa parou para não "
++                    f"insistir. Tente de novo a partir de {quando:%d/%m/%Y} às {quando:%H:%M} "
++                    "(hora local), rodando o mesmo comando."
++                ) from exc
++            minutos = ESPERAS_ESCADA_MINUTOS[erros - 1]
++            segundos = minutos * 60
++            retry_after = getattr(exc, "retry_after", None)
++            if retry_after is not None:
++                segundos = max(segundos, math.ceil(retry_after))
++            motivo = "HTTP 429 (limite de requisições)" if resultado == "429" else "falha de conexão"
++            painel.mensagem(
++                f"      [ESPERA] Erro {erros} de {ERROS_ATE_PARAR} em {descricao}: {motivo}. "
++                f"Nova tentativa em {minutos} min."
++            )
++            esperar_com_contagem(relogio, painel, segundos, f"tentar de novo: {descricao}")
++
++
++def caminho_log_solicitacoes(raiz: Path) -> Path:
++    return raiz / (os.getenv("CBS_LOG_SOLICITACOES", "").strip() or ARQUIVO_LOG_SOLICITACOES)
++
++
++def registrar_solicitacao(
++    caminho: Path | None, tipo: str, resultado: str, tiquete: str, painel: Painel
++) -> None:
++    """Acrescenta uma linha ao registro local. Falha ao gravar só gera aviso: o programa segue."""
++    if caminho is None:
++        return
++    resumo = (tiquete or "").strip()[:TAMANHO_TIQUETE_LOG]
++    if resumo[:1] in ("=", "+", "-", "@"):
++        resumo = "'" + resumo  # não deixa o Excel ler o texto como fórmula
++    try:
++        novo = not caminho.exists() or caminho.stat().st_size == 0
++        caminho.parent.mkdir(parents=True, exist_ok=True)
++        with caminho.open("a", encoding="utf-8-sig", newline="") as arquivo:
++            escritor = csv.writer(arquivo, delimiter=";", lineterminator="\r\n")
++            if novo:
++                escritor.writerow(CABECALHO_LOG_SOLICITACOES)
++            escritor.writerow([datetime.now().strftime("%d/%m/%Y %H:%M:%S"), tipo, resultado, resumo])
++    except OSError as exc:
++        painel.mensagem(
++            f"      [AVISO] Não foi possível gravar o registro em {caminho.name} "
++            f"({exc.strerror or exc}). O programa continua."
++        )
++
++
+ def executar_fluxo_extracao(
+     cliente: ClienteApiCBS,
+     cnpj_base: str,
+@@ -775,6 +926,7 @@ def executar_fluxo_extracao(
+     intervalo_consulta: int = INTERVALO_CONSULTA_PADRAO,
+     tempo_maximo_segundos: int = TEMPO_MAXIMO_ESPERA_SEGUNDOS,
+     relogio: Relogio | None = None,
++    caminho_log: Path | None = None,
+ ) -> Path:
+     """
+     Orquestra o fluxo completo em 5 etapas:
+@@ -783,8 +935,10 @@ def executar_fluxo_extracao(
+     3. Consulta a situação.
+     4. Aguarda o processamento, consultando no intervalo mínimo configurado.
+     5. Obtém a urlAssinada, baixa e grava o JSON.
+-    HTTP 429 em token, situação ou download: espera e tenta de novo.
+-    HTTP 429 no POST: não repete (pode gastar cota) e encerra com mensagem.
++    /token e POST: HTTP 429 ou falha de conexão seguem a escada (30 min, 240 min, para).
++    HTTP 401/403/404 no /token ou no POST: para na hora, explicando a causa.
++    HTTP 429 na situação ou no download: espera progressiva (60 s em diante), como antes.
++    O tempo máximo de espera conta a partir do tíquete recebido.
+     """
+     config = obter_tipo_consulta(tipo)
+     if repo_tiquete.tipo != tipo:
+@@ -794,11 +948,9 @@ def executar_fluxo_extracao(
+ 
+     relogio = relogio or Relogio()
+     painel = Painel()
+-    inicio = relogio.agora()
+-    prazo_final = inicio + tempo_maximo_segundos
+ 
+     painel.mensagem("[1/5] Autenticando")
+-    token = _executar_com_espera_429(cliente.obter_token, "autenticação", relogio, prazo_final, painel)
++    token = _executar_com_escada(cliente.obter_token, "autenticação (/token)", relogio, painel)
+     painel.mensagem(f"      Autenticado (token {token.token_type}, válido por {token.expires_in} s).")
+ 
+     estado = repo_tiquete.carregar_ativo(cnpj_base)
+@@ -813,20 +965,26 @@ def executar_fluxo_extracao(
+                 "Solicitação cancelada pelo usuário. Nenhuma requisição POST foi enviada e a cota foi preservada."
+             )
+         painel.mensagem(f"[2/5] Solicitando {config.rotulo}")
+-        try:
+-            estado = cliente.solicitar(cnpj_base, tipo)
+-        except ErroLimiteRequisicoesCBS as exc:
+-            espera = calcular_espera_429(1, exc.retry_after)
+-            raise ErroLimiteSolicitacaoCBS(
+-                f"{exc}. O POST de solicitação NÃO foi repetido automaticamente, porque "
+-                "cada tentativa pode gastar cota. Nenhum tíquete foi recebido, então não há "
+-                f"o que salvar. Aguarde pelo menos {espera} s e rode o mesmo comando de novo."
+-            ) from exc
+-        # O tíquete vai para o disco ANTES da primeira consulta de situação.
++
++        def registrar(resultado: str, tiquete: str = "") -> None:
++            registrar_solicitacao(caminho_log, tipo, resultado, tiquete, painel)
++
++        estado = _executar_com_escada(
++            lambda: cliente.solicitar(cnpj_base, tipo),
++            f"solicitação de {config.rotulo} (POST)",
++            relogio,
++            painel,
++            registrar,
++        )
++        # O tíquete vai para o disco ANTES de qualquer espera ou consulta de situação.
+         repo_tiquete.salvar(estado)
+         painel.mensagem(
+             f"      Tíquete {estado.tiquete_solicitacao} salvo em {repo_tiquete.caminho.name}."
+         )
++        registrar("aceita", estado.tiquete_solicitacao)
++
++    inicio = relogio.agora()
++    prazo_final = inicio + tempo_maximo_segundos
+ 
+     painel.mensagem(
+         f"[3/5] Consultando situação (intervalo mínimo {intervalo_consulta} s; "
+@@ -930,29 +1088,50 @@ def ler_tipo_consulta(argumentos: list[str]) -> str:
+     return obter_tipo_consulta(argumentos[0]).nome
+ 
+ 
++def ler_tipos_consulta(argumentos: list[str]) -> list[str]:
++    """Nenhum argumento = débitos; "todos" = débitos e depois créditos."""
++    if len(argumentos) == 1 and argumentos[0] == TIPO_TODOS:
++        return list(TIPOS_CONSULTA)
++    return [ler_tipo_consulta(argumentos)]
++
++
+ def _pasta_configurada(raiz: Path, config: TipoConsulta) -> Path:
+     valor = os.getenv(config.variavel_pasta, "").strip()
+     return raiz / (valor or config.pasta_padrao)
+ 
+ 
++def _resumo_modo_todos(tipos: list[str], concluidos: list[str], falhou: str | None) -> None:
++    """No modo todos, diz o que rodou e o que faltou."""
++    if len(tipos) < 2:
++        return
++    feitos = ", ".join(TIPOS_CONSULTA[t].rotulo for t in concluidos) or "nenhum"
++    faltaram = [TIPOS_CONSULTA[t].rotulo for t in tipos if t not in concluidos]
++    texto = f"[RESUMO] Concluído: {feitos} | Faltou: {', '.join(faltaram) or 'nada'}"
++    if falhou is not None:
++        seguintes = [TIPOS_CONSULTA[t].rotulo for t in tipos[tipos.index(falhou) + 1:]]
++        texto += f" ({TIPOS_CONSULTA[falhou].rotulo} falhou"
++        texto += f"; {', '.join(seguintes)} não foi solicitado)" if seguintes else ")"
++    print(texto, file=sys.stderr if falhou else sys.stdout)
++
++
+ def main() -> None:
+     try:
+-        tipo = ler_tipo_consulta(sys.argv[1:])
++        tipos = ler_tipos_consulta(sys.argv[1:])
+     except ValueError as exc:
+         print(f"[ERRO DE USO] {exc}", file=sys.stderr)
+-        print("Uso: python CODIGO/api_cbs.py [debitos|creditos]  (padrão: debitos)", file=sys.stderr)
++        print("Uso: python CODIGO/api_cbs.py [debitos|creditos|todos]  (padrão: debitos)", file=sys.stderr)
+         sys.exit(2)
+-    config = TIPOS_CONSULTA[tipo]
++    modo_todos = len(tipos) > 1
+ 
+     raiz = localizar_raiz_projeto()
+     cliente = ClienteApiCBS.from_env(raiz / ".env")
+     cnpj_base = os.getenv("CBS_CNPJ_BASE", "").strip()
+-    pasta_saida = _pasta_configurada(raiz, config)
+-    repo_tiquete = RepositorioTiquete(raiz / config.arquivo_tiquete, tipo)
++    pasta_debitos = _pasta_configurada(raiz, TIPOS_CONSULTA[TIPO_PADRAO])
+ 
+-    if tipo != TIPO_PADRAO:
+-        pasta_debitos = _pasta_configurada(raiz, TIPOS_CONSULTA[TIPO_PADRAO])
+-        if pasta_saida.resolve() == pasta_debitos.resolve():
++    for tipo in tipos:
++        config = TIPOS_CONSULTA[tipo]
++        pasta_saida = _pasta_configurada(raiz, config)
++        if tipo != TIPO_PADRAO and pasta_saida.resolve() == pasta_debitos.resolve():
+             print(
+                 f"[ERRO DE CONFIGURAÇÃO] {config.variavel_pasta} aponta para a mesma pasta dos débitos "
+                 f"({pasta_saida}). Use uma pasta separada para {config.rotulo}.",
+@@ -960,60 +1139,104 @@ def main() -> None:
+             )
+             sys.exit(2)
+ 
++    rotulos = " e depois ".join(TIPOS_CONSULTA[t].rotulo for t in tipos)
+     print(
+-        f"Iniciando extração CBS ({config.rotulo}) | Base: {cliente.base_url} | "
++        f"Iniciando extração CBS ({rotulos}) | Base: {cliente.base_url} | "
+         f"CNPJ Base: {mascarar_cnpj(cnpj_base)}"
+     )
+     intervalo = ler_intervalo_consulta()
+     espera_teste = ler_espera_teste(cliente.base_url)
+     if espera_teste is not None:
+         print(f"[MODO TESTE] Esperas reais limitadas a {espera_teste} s (servidor local).")
++    relogio = Relogio(espera_teste)
++    caminho_log = caminho_log_solicitacoes(raiz)
++
++    repos = {t: RepositorioTiquete(raiz / TIPOS_CONSULTA[t].arquivo_tiquete, t) for t in tipos}
++    vai_solicitar = {t: repos[t].carregar_ativo(cnpj_base) is None for t in tipos}
++    if modo_todos:
++        # As duas confirmações vêm antes de começar, para a pausa não parar esperando resposta.
++        for tipo in tipos:
++            if vai_solicitar[tipo] and not _confirmar_consumo_cota_post(cnpj_base, tipo):
++                print(
++                    "[CANCELADO] Solicitação cancelada pelo usuário. Nenhuma requisição POST "
++                    "foi enviada e a cota foi preservada."
++                )
++                sys.exit(0)
+ 
+-    try:
+-        executar_fluxo_extracao(
+-            cliente=cliente,
+-            cnpj_base=cnpj_base,
+-            repo_tiquete=repo_tiquete,
+-            pasta_saida=pasta_saida,
+-            tipo=tipo,
+-            intervalo_consulta=intervalo,
+-            relogio=Relogio(espera_teste),
+-        )
+-    except SolicitacaoCanceladaPeloUsuarioCBS as exc:
+-        print(f"[CANCELADO] {exc}")
+-        sys.exit(0)
+-    except KeyboardInterrupt:
+-        print()
+-        if repo_tiquete.carregar_ativo(cnpj_base) is not None:
+-            print(
+-                f"[INTERROMPIDO] Programa encerrado pelo usuário. O tíquete está salvo em "
+-                f"{repo_tiquete.caminho.name}. Rode o mesmo comando para retomar de onde parou, "
+-                "sem gastar cota."
+-            )
+-        else:
+-            print("[INTERROMPIDO] Programa encerrado pelo usuário. Não havia tíquete pendente salvo.")
+-        sys.exit(130)
+-    except ErroApiCBS as exc:
+-        print(f"\n[ERRO]  {type(exc).__name__}: {exc}", file=sys.stderr)
+-        for linha in descrever_local_erro(exc):
+-            print(linha, file=sys.stderr)
+-        if modo_depuracao():
+-            print(
+-                "[DEBUG] CBS_DEBUG=1: traceback completo abaixo. Pode conter dados do contribuinte; "
+-                "não envie a terceiros sem conferir.",
+-                file=sys.stderr,
+-            )
+-            traceback.print_exception(exc, file=sys.stderr)
+-        else:
+-            print("[DICA]  Para ver o traceback completo, rode com CBS_DEBUG=1.", file=sys.stderr)
+-        # ERRO, EXPIRADA e INVALIDO já marcaram o tíquete como encerrado; os demais casos o mantêm.
+-        if repo_tiquete.carregar_ativo(cnpj_base) is not None:
+-            print(
+-                f"[INFO] O tíquete continua salvo em {repo_tiquete.caminho.name}. "
+-                "Rode o mesmo comando para retomar sem gastar cota.",
+-                file=sys.stderr,
++    concluidos: list[str] = []
++    for indice, tipo in enumerate(tipos):
++        config = TIPOS_CONSULTA[tipo]
++        repo_tiquete = repos[tipo]
++        if indice > 0 and vai_solicitar[tipos[indice - 1]] and vai_solicitar[tipo]:
++            try:
++                painel_pausa = Painel()
++                painel_pausa.mensagem(
++                    f"\n[PAUSA] {PAUSA_ENTRE_TIPOS_MINUTOS} min entre a solicitação de "
++                    f"{TIPOS_CONSULTA[tipos[indice - 1]].rotulo} e a de {config.rotulo}."
++                )
++                esperar_com_contagem(
++                    relogio, painel_pausa, PAUSA_ENTRE_TIPOS_MINUTOS * 60, f"solicitar {config.rotulo}"
++                )
++            except KeyboardInterrupt:
++                print()
++                print(f"[INTERROMPIDO] Programa encerrado durante a pausa; {config.rotulo} não foi solicitado.")
++                _resumo_modo_todos(tipos, concluidos, None)
++                sys.exit(130)
++        if modo_todos:
++            print(f"\n=== {config.rotulo.upper()} ===")
++
++        try:
++            executar_fluxo_extracao(
++                cliente=cliente,
++                cnpj_base=cnpj_base,
++                repo_tiquete=repo_tiquete,
++                pasta_saida=_pasta_configurada(raiz, config),
++                auto_confirmar=modo_todos,
++                tipo=tipo,
++                intervalo_consulta=intervalo,
++                relogio=relogio,
++                caminho_log=caminho_log,
+             )
+-        sys.exit(1)
++        except SolicitacaoCanceladaPeloUsuarioCBS as exc:
++            print(f"[CANCELADO] {exc}")
++            sys.exit(0)
++        except KeyboardInterrupt:
++            print()
++            if repo_tiquete.carregar_ativo(cnpj_base) is not None:
++                print(
++                    f"[INTERROMPIDO] Programa encerrado pelo usuário. O tíquete está salvo em "
++                    f"{repo_tiquete.caminho.name}. Rode o mesmo comando para retomar de onde parou, "
++                    "sem gastar cota."
++                )
++            else:
++                print("[INTERROMPIDO] Programa encerrado pelo usuário. Não havia tíquete pendente salvo.")
++            _resumo_modo_todos(tipos, concluidos, None)
++            sys.exit(130)
++        except ErroApiCBS as exc:
++            print(f"\n[ERRO]  {type(exc).__name__}: {exc}", file=sys.stderr)
++            for linha in descrever_local_erro(exc):
++                print(linha, file=sys.stderr)
++            if modo_depuracao():
++                print(
++                    "[DEBUG] CBS_DEBUG=1: traceback completo abaixo. Pode conter dados do contribuinte; "
++                    "não envie a terceiros sem conferir.",
++                    file=sys.stderr,
++                )
++                traceback.print_exception(exc, file=sys.stderr)
++            else:
++                print("[DICA]  Para ver o traceback completo, rode com CBS_DEBUG=1.", file=sys.stderr)
++            # ERRO, EXPIRADA e INVALIDO já marcaram o tíquete como encerrado; os demais casos o mantêm.
++            if repo_tiquete.carregar_ativo(cnpj_base) is not None:
++                print(
++                    f"[INFO] O tíquete continua salvo em {repo_tiquete.caminho.name}. "
++                    "Rode o mesmo comando para retomar sem gastar cota.",
++                    file=sys.stderr,
++                )
++            _resumo_modo_todos(tipos, concluidos, tipo)
++            sys.exit(1)
++        concluidos.append(tipo)
++
++    _resumo_modo_todos(tipos, concluidos, None)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/CODIGO/ler_credito.py "b/CODIGO/ler_credito.py"
+index f50563a..a62ba0f 100644
+--- a/CODIGO/ler_credito.py
++++ "b/CODIGO/ler_credito.py"	
+@@ -5,7 +5,8 @@ Lê todos os arquivos de CBS_PASTA_SAIDA_CREDITOS (padrão CODIGO/json_api_credi
+ acumula por (chave, emissao, origem) e mostra todos os campos documentados, com total por PA.
+ A origem entra na identidade porque um crédito normal e o cancelamento/devolução da
+ mesma nota podem ter a mesma chave e a mesma emissão.
+-Não confere saldo credor: a fórmula ainda não foi definida pela contabilidade.
++Mostra só os valores da API: o programa não faz conta sobre os créditos
++(além do total por PA).
+ """
+ from collections import Counter
+ from dataclasses import dataclass, field
+@@ -86,11 +87,6 @@ CHAVES_DOC_POR_BLOCO: dict[tuple[str, ...], tuple[str, ...]] = {
+     ("apropriacao", "utilizacao", "naoUtilizado"): ("saldoCredor", "pedidoRessarcimento"),
+ }
+ 
+-PARTES_APROPRIACAO: tuple[str, ...] = tuple(
+-    f"cbs.apropriacao.{c}" for c in ("inapropriavel", "suspenso", "prescrito", "aApropriar", "apropriado")
+-)
+-
+-FRASE_CONFERENCIA = "a documentação não define esta igualdade; confirmar com o contador"
+ DATA_MINIMA = datetime.min.replace(tzinfo=timezone.utc)
+ ORIGEM_DESCONHECIDA = "?"
+ 
+@@ -407,13 +403,6 @@ def _valor_exibicao(credito: Credito, nome: str) -> str:
+     return formatar_decimal_br(valor)
+ 
+ 
+-def _soma_partes(credito: Credito) -> Decimal | None:
+-    partes = [credito.valores.get(n) for n in PARTES_APROPRIACAO]
+-    if any(p is None for p in partes):
+-        return None
+-    return sum(partes, Decimal("0"))
+-
+-
+ def _exibir_credito(credito: Credito) -> None:
+     c = credito
+     chave, emissao, origem_id = c.identificador
+@@ -450,17 +439,6 @@ def _exibir_credito(credito: Credito) -> None:
+         f"pedidoRessarcimento={v('cbs.apropriacao.utilizacao.naoUtilizado.pedidoRessarcimento')}"
+     )
+ 
+-    soma = _soma_partes(c)
+-    apurado = c.valores.get("cbs.apurado")
+-    if soma is None or apurado is None:
+-        print("       Conferência informativa: não calculada (há valor não numérico).")
+-    elif soma == apurado:
+-        print(f"       Conferência informativa: soma das partes de apropriacao={formatar_decimal_br(soma)} "
+-              f"| apurado={formatar_decimal_br(apurado)} [iguais]")
+-    else:
+-        print(f"       Conferência informativa: soma das partes de apropriacao={formatar_decimal_br(soma)} "
+-              f"| apurado={formatar_decimal_br(apurado)} [DIFERENTES: {FRASE_CONFERENCIA}]")
+-
+     for motivo in c.pendencias:
+         print(f"         * pendência: {motivo}")
+     if c.extras:
+@@ -524,9 +502,6 @@ def exibir_relatorio_creditos(
+                 total = sum((c.valores[nome] for c in somaveis), Decimal("0"))  # type: ignore[misc]
+                 print(f"       {nome} = {formatar_decimal_br(total)}")
+ 
+-    print(f"\n{sub}\nPENDÊNCIAS DO PROJETO\n{sub}")
+-    print("  * Fórmula do saldo credor não definida pela contabilidade: nenhuma conferência de saldoCredor é feita.")
+-
+     print(f"\n{sub}\nCADERNO DE OCORRÊNCIAS ({len(ocorrencias)})\n{sub}")
+     if not ocorrencias:
+         print("  Nenhuma ocorrência registrada.")
+diff --git a/CODIGO/ler_debito.py "b/CODIGO/ler_debito.py"
+index 11c31e8..130be0b 100644
+--- a/CODIGO/ler_debito.py
++++ "b/CODIGO/ler_debito.py"	
+@@ -81,7 +81,7 @@ class Severidade(str, Enum):
+ class Ocorrencia:
+     origem: str                  # Ex: "API 1 (debitos_cbs_...json)", "NOTA 1 (notas_...json)"
+     severidade: Severidade
+-    tipo: str                    # Ex: "chave_invalida", "codificacao_invalida", "saldo_inconsistente"
++    tipo: str                    # Ex: "chave_invalida", "codificacao_invalida", "campo_ausente"
+     identificador: str | None    # Chave|emissão quando houver
+     detalhe: str                 # Mensagem descritiva
+ 
+@@ -118,7 +118,6 @@ class DiferencaCampo:
+ class ItemConciliado:
+     identificador: tuple[str, str]
+     nota_api: dict[str, Any]
+-    alerta_saldo: str | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -127,7 +126,6 @@ class ItemDivergente:
+     nota_api: dict[str, Any]
+     nota_contabilidade: dict[str, Any]
+     diferencas: list[DiferencaCampo]
+-    alerta_saldo: str | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -675,16 +673,14 @@ def consolidar_notas_contabilidade(
+     return base_notas, ocorrencias
+ 
+ 
+-def validar_formula_saldo(
++def validar_campos_cbs(
+     debitos: dict[tuple[str, str], dict[str, Any]],
+-) -> tuple[list[Ocorrencia], set[tuple[str, str]]]:
++) -> list[Ocorrencia]:
+     """
+-    Confere a integridade matemática do bloco 'cbs' de cada débito.
+-    Retorna as ocorrências geradas e o conjunto de identificadores cuja
+-    fórmula de saldo falhou (para sinalização na Opção B).
++    Confere a estrutura do bloco 'cbs' de cada débito: bloco presente, campos
++    obrigatórios presentes e valores numéricos. Não faz conta com os valores.
+     """
+     ocorrencias: list[Ocorrencia] = []
+-    saldos_inconsistentes: set[tuple[str, str]] = set()
+ 
+     for identificador, debito in debitos.items():
+         id_str = f"{identificador[0]}|{identificador[1]}"
+@@ -698,7 +694,7 @@ def validar_formula_saldo(
+                     severidade=Severidade.ERRO,
+                     tipo="campo_ausente",
+                     identificador=id_str,
+-                    detalhe="Objeto 'cbs' ausente ou inválido para conferência de saldo.",
++                    detalhe="Objeto 'cbs' ausente ou inválido.",
+                 )
+             )
+             continue
+@@ -719,13 +715,10 @@ def validar_formula_saldo(
+             )
+             continue
+ 
+-        valores_dec: dict[str, Decimal] = {}
+-        campo_invalido = False
+         campos_verificar = sorted(set(TODOS_CAMPOS_CBS) | set(cbs.keys()))
+ 
+         for campo in campos_verificar:
+-            val_dec = _normalizar_valor_cbs(cbs.get(campo))
+-            if val_dec is None:
++            if _normalizar_valor_cbs(cbs.get(campo)) is None:
+                 ocorrencias.append(
+                     Ocorrencia(
+                         origem=origem,
+@@ -735,39 +728,9 @@ def validar_formula_saldo(
+                         detalhe=f"Valor não numérico em 'cbs.{campo}': {cbs.get(campo)!r}.",
+                     )
+                 )
+-                campo_invalido = True
+                 break
+-            valores_dec[campo] = val_dec
+ 
+-        if campo_invalido:
+-            continue
+-
+-        saldo_calculado = (
+-            valores_dec["apurado"]
+-            - valores_dec["extinto"]
+-            - valores_dec["suspenso"]
+-            - valores_dec["inexigivel"]
+-        )
+-        saldo_informado = valores_dec["saldoDevedor"]
+-
+-        if saldo_informado != saldo_calculado:
+-            saldos_inconsistentes.add(identificador)
+-            ocorrencias.append(
+-                Ocorrencia(
+-                    origem=origem,
+-                    severidade=Severidade.ERRO,
+-                    tipo="saldo_inconsistente",
+-                    identificador=id_str,
+-                    detalhe=(
+-                        f"Divergência no saldoDevedor: informado={saldo_informado}, "
+-                        f"calculado={saldo_calculado} "
+-                        f"(apurado={valores_dec['apurado']} - extinto={valores_dec['extinto']} "
+-                        f"- suspenso={valores_dec['suspenso']} - inexigivel={valores_dec['inexigivel']})."
+-                    ),
+-                )
+-            )
+-
+-    return ocorrencias, saldos_inconsistentes
++    return ocorrencias
+ 
+ 
+ def _diagnosticar_elegibilidade_cbs(debito: dict[str, Any], lado: str) -> list[str]:
+@@ -823,29 +786,9 @@ def _comparar_bloco_cbs(
+     return diferencas
+ 
+ 
+-def _montar_alerta_saldo(
+-    identificador: tuple[str, str],
+-    inconsistentes_api: set[tuple[str, str]],
+-    inconsistentes_contab: set[tuple[str, str]],
+-) -> str | None:
+-    """Identifica se o débito possui inconsistência de saldo em alguma das bases (Opção B)."""
+-    erro_api = identificador in inconsistentes_api
+-    erro_contab = identificador in inconsistentes_contab
+-
+-    if erro_api and erro_contab:
+-        return "API e Contabilidade"
+-    if erro_api:
+-        return "API"
+-    if erro_contab:
+-        return "Contabilidade"
+-    return None
+-
+-
+ def conciliar_debitos(
+     base_api: dict[tuple[str, str], dict[str, Any]],
+     debitos_contabilidade: dict[tuple[str, str], dict[str, Any]],
+-    inconsistentes_api: set[tuple[str, str]],
+-    inconsistentes_contab: set[tuple[str, str]],
+ ) -> ResultadoConciliacao:
+     """Cruza a base consolidada da API contra os débitos consolidados da contabilidade."""
+     resultado = ResultadoConciliacao()
+@@ -882,9 +825,6 @@ def conciliar_debitos(
+             continue
+ 
+         diferencas = _comparar_bloco_cbs(deb_api, deb_contab)
+-        alerta_saldo = _montar_alerta_saldo(
+-            identificador, inconsistentes_api, inconsistentes_contab
+-        )
+ 
+         if diferencas:
+             resultado.divergentes.append(
+@@ -893,7 +833,6 @@ def conciliar_debitos(
+                     nota_api=deb_api,
+                     nota_contabilidade=deb_contab,
+                     diferencas=diferencas,
+-                    alerta_saldo=alerta_saldo,
+                 )
+             )
+         else:
+@@ -901,7 +840,6 @@ def conciliar_debitos(
+                 ItemConciliado(
+                     identificador=identificador,
+                     nota_api=deb_api,
+-                    alerta_saldo=alerta_saldo,
+                 )
+             )
+ 
+@@ -1061,12 +999,7 @@ def exibir_relatorio(
+         print(subseparador)
+         for item in resultado.sem_alteracao:
+             chave, emissao = item.identificador
+-            tag_status = (
+-                f"[OK - SALDO INCONSISTENTE ({item.alerta_saldo})]"
+-                if item.alerta_saldo
+-                else "[OK]"
+-            )
+-            print(f"  {tag_status} Chave: {exibir_chave(chave)} | Emissão: {emissao}")
++            print(f"  [OK] Chave: {exibir_chave(chave)} | Emissão: {emissao}")
+             print(f"       API -> {_formatar_resumo_nota(item.nota_api, completo=True)}")
+ 
+     if resultado.divergentes:
+@@ -1075,12 +1008,7 @@ def exibir_relatorio(
+         print(subseparador)
+         for item in resultado.divergentes:
+             chave, emissao = item.identificador
+-            extra_saldo = (
+-                f" [SALDO INCONSISTENTE: {item.alerta_saldo}]"
+-                if item.alerta_saldo
+-                else ""
+-            )
+-            print(f"  [DIVERGENTE]{extra_saldo} Chave: {exibir_chave(chave)} | Emissão: {emissao}")
++            print(f"  [DIVERGENTE] Chave: {exibir_chave(chave)} | Emissão: {emissao}")
+             print(f"       Nota API          -> {_formatar_resumo_nota(item.nota_api, completo=True)}")
+             print(f"       Nota Contabilidade-> {_formatar_resumo_nota(item.nota_contabilidade)}")
+             print("       Campos divergentes:")
+@@ -1255,16 +1183,12 @@ def carregar_e_conciliar_debitos(pasta_api: Path, pasta_notas: Path) -> DadosDeb
+     debitos_contabilidade, ocorrencias_notas_dup = consolidar_notas_contabilidade(arquivos_notas)
+     todas_ocorrencias.extend(ocorrencias_notas_dup)
+ 
+-    oc_saldo_api, inconsistentes_api = validar_formula_saldo(base_api)
+-    oc_saldo_contab, inconsistentes_contab = validar_formula_saldo(debitos_contabilidade)
+-    todas_ocorrencias.extend(oc_saldo_api)
+-    todas_ocorrencias.extend(oc_saldo_contab)
++    todas_ocorrencias.extend(validar_campos_cbs(base_api))
++    todas_ocorrencias.extend(validar_campos_cbs(debitos_contabilidade))
+ 
+     resultado = conciliar_debitos(
+         base_api=base_api,
+         debitos_contabilidade=debitos_contabilidade,
+-        inconsistentes_api=inconsistentes_api,
+-        inconsistentes_contab=inconsistentes_contab,
+     )
+     dados.atualizacoes_api = atualizacoes_api
+     dados.resultado = resultado
+diff --git a/CODIGO/converter_tabela.py "b/CODIGO/converter_tabela.py"
+index befdafb..a863400 100644
+--- a/CODIGO/converter_tabela.py
++++ "b/CODIGO/converter_tabela.py"	
+@@ -70,7 +70,7 @@ NOTA_FORMULAS = "Valores calculados por fórmula a partir da aba Dados."
+ TIPOS_VALIDOS = ("debitos", "creditos", "todos")
+ OPCOES_MENU: dict[str, str | None] = {"1": "debitos", "2": "creditos", "3": "todos", "0": None}
+ 
+-COLUNAS_CONCILIACAO_FIXAS = ["status", "chave", "emissao", "pa", "alerta_saldo"]
++COLUNAS_CONCILIACAO_FIXAS = ["status", "chave", "emissao", "pa"]
+ COLUNAS_OCORRENCIAS = ["severidade", "arquivo", "tipo", "identificador", "detalhe"]
+ 
+ STATUS_SEM_ALTERACAO = "sem alteração"
+@@ -351,26 +351,26 @@ def linhas_conciliacao(dados: DadosDebitos, notas_contab: dict[tuple[str, str],
+     """Uma linha por débito (chave + emissão), com o status já decidido pela conciliação do ler_debito.py."""
+     base_api = dados.base_api or {}
+     r = dados.resultado
+-    itens: list[tuple[tuple[str, str], str, dict | None, dict | None, str | None, str, str]] = []
++    itens: list[tuple[tuple[str, str], str, dict | None, dict | None, str, str]] = []
+     for item in r.sem_alteracao:
+         itens.append((item.identificador, STATUS_SEM_ALTERACAO, item.nota_api,
+-                      notas_contab.get(item.identificador), item.alerta_saldo, "", ""))
++                      notas_contab.get(item.identificador), "", ""))
+     for item in r.divergentes:
+         divergentes = ", ".join(d.campo for d in item.diferencas)
+         itens.append((item.identificador, STATUS_DIVERGENTE, item.nota_api, item.nota_contabilidade,
+-                      item.alerta_saldo, divergentes, ""))
++                      divergentes, ""))
+     for item in r.pendentes:
+         itens.append((item.identificador, STATUS_PENDENTE, item.nota_api, item.nota_contabilidade,
+-                      None, "", " | ".join(item.motivos)))
++                      "", " | ".join(item.motivos)))
+     for identificador in r.somente_api:
+-        itens.append((identificador, STATUS_SOMENTE_API, base_api.get(identificador), None, None, "", ""))
++        itens.append((identificador, STATUS_SOMENTE_API, base_api.get(identificador), None, "", ""))
+     for identificador in r.somente_contabilidade:
+-        itens.append((identificador, STATUS_SOMENTE_CONTAB, None, notas_contab.get(identificador), None, "", ""))
++        itens.append((identificador, STATUS_SOMENTE_CONTAB, None, notas_contab.get(identificador), "", ""))
+ 
+     linhas: list[list[Any]] = []
+-    for identificador, status, api, contab, alerta, divergentes, motivos in sorted(itens, key=lambda i: i[0]):
++    for identificador, status, api, contab, divergentes, motivos in sorted(itens, key=lambda i: i[0]):
+         pa = (api or contab or {}).get("pa")
+-        linha: list[Any] = [status, identificador[0], para_data(identificador[1]), pa, alerta]
++        linha: list[Any] = [status, identificador[0], para_data(identificador[1]), pa]
+         for campo in CAMPOS_CBS_EXIBICAO:
+             linha.append(_valor_cbs_nota(api, campo))
+             linha.append(_valor_cbs_nota(contab, campo))
+diff --git a/CODIGO/mock_servidor_cbs.py "b/CODIGO/mock_servidor_cbs.py"
+index 2017133..9cfd351 100644
+--- a/CODIGO/mock_servidor_cbs.py
++++ "b/CODIGO/mock_servidor_cbs.py"	
+@@ -42,8 +42,11 @@ _SOLICITACOES: dict[str, dict[str, object]] = {}
+ # MOCK_LIMITE_N chamadas (padrão 2) de cada rota e depois funcionam.
+ # MOCK_LIMITE_RETRY_AFTER (opcional) envia o cabeçalho Retry-After com esse valor.
+ # MOCK_CENARIO=limite_post: o POST de solicitação sempre responde HTTP 429.
++# MOCK_CENARIO=limite_post_n: o POST responde HTTP 429 nas primeiras MOCK_LIMITE_N chamadas
++# (padrão 2, contando débitos e créditos juntos) e depois funciona (teste da escada 30/240 min).
++# MOCK_CENARIO=proibido_post: o POST de solicitação responde HTTP 403 (sem permissão).
+ # MOCK_CENARIO=vazio: o arquivo de retorno vem com "apuracao": [] (janela sem novidades; não é erro).
+-_CHAMADAS_LIMITADAS: dict[str, int] = {"token": 0, "situacao": 0}
++_CHAMADAS_LIMITADAS: dict[str, int] = {"token": 0, "situacao": 0, "post": 0}
+ 
+ 
+ def _cenario_atual() -> str:
+@@ -89,7 +92,6 @@ def _gerar_payload_debitos_mock(cnpj_base: str, tiquete: str) -> dict[str, objec
+                     {
+                         # Origem diferente de 0 e documento diferente de 55 (teste de "código - nome").
+                         # Os campos de cbs são idênticos aos da nota 1015 de exemplo.
+-                        # saldoDevedor = apurado - extinto - suspenso - inexigivel = 250 - 50 - 0 - 0 = 200.
+                         "origem": 30,
+                         "documento": 91,
+                         "chave": "35261012345678000199550010000001011000001015",
+@@ -272,9 +274,9 @@ class MockCBSHandler(BaseHTTPRequestHandler):
+             extras["Retry-After"] = retry_after
+         self._enviar_json(429, {"message": "API rate limit exceeded"}, cabecalhos_extras=extras)
+ 
+-    def _responder_limite_se_preciso(self, rota_limitada: str) -> bool:
+-        """No cenário 'limite', devolve 429 nas primeiras N chamadas da rota."""
+-        if _cenario_atual() != "limite":
++    def _responder_limite_se_preciso(self, rota_limitada: str, cenario: str = "limite") -> bool:
++        """No cenário informado (padrão 'limite'), devolve 429 nas primeiras N chamadas da rota."""
++        if _cenario_atual() != cenario:
+             return False
+         try:
+             limite_n = int(os.getenv("MOCK_LIMITE_N", "2"))
+@@ -411,6 +413,16 @@ class MockCBSHandler(BaseHTTPRequestHandler):
+             self._enviar_429()
+             return
+ 
++        if self._responder_limite_se_preciso("post", "limite_post_n"):
++            return
++
++        if _cenario_atual() == "proibido_post":
++            self._enviar_json(
++                403,
++                {"codigoErro": "SEM_PERMISSAO", "mensagemErro": "Credencial sem permissão para este CNPJ."},
++            )
++            return
++
+         if not (cnpj_base.isdigit() and len(cnpj_base) == 8):
+             self._enviar_json(
+                 400,
+@@ -424,7 +436,7 @@ class MockCBSHandler(BaseHTTPRequestHandler):
+         tiquete = f"tkt-{secrets.token_hex(8)}"
+         arquivo_id = f"{tipo}-{secrets.token_hex(6)}.json"
+         cenario_forcado = _cenario_atual()
+-        if cenario_forcado == "limite":
++        if cenario_forcado in ("limite", "limite_post_n"):
+             # Depois dos 429 iniciais, o processamento segue como sucesso.
+             cenario_forcado = "sucesso"
+         if cenario_forcado == "vazio":
+diff --git a/README.md "b/README.md"
+index f395593..44eb4ea 100644
+--- a/README.md
++++ "b/README.md"	
+@@ -58,7 +58,7 @@ Quando o programa pedir confirmação, digite `s`. No teste, nenhuma cota real 
+ 
+ O servidor falso devolve os débitos no formato da documentação (`tiqueteSolicitacao`, `niConsumidor`, `origem`, `documento`, `registro`, `atualizacao`), com os zeros omitidos como na API real. Os valores são inventados e não provam se `pgtoAntecipado` está dentro de `extinto`.
+ 
+-O `pgtoAntecipado` é só exibido e comparado. Ele não entra na fórmula do saldo, porque a documentação não diz se já está dentro de `extinto`. Se vier com valor que não é número, o débito vai para pendentes e o programa continua.
++O `pgtoAntecipado` é só exibido e comparado com a nota da contabilidade. Se vier com valor que não é número, o débito vai para pendentes e o programa continua.
+ 
+ ## As 5 etapas da extração
+ 
+@@ -71,9 +71,19 @@ O texto é o mesmo para débitos e créditos:
+     [5/5] Arquivo baixado e salvo com sucesso
+ 
+ - No terminal, a linha da etapa 4 é atualizada no mesmo lugar.
+-- **Limite da API (HTTP 429)** no token, na situação ou no download: o programa não encerra. Ele espera e tenta de novo. Se a resposta trouxer `Retry-After`, ele respeita esse valor (nunca menos de 60 s). Senão, espera 60, 120, 240 e 480 s, e depois 600 s em cada nova tentativa.
+-- **HTTP 429 no POST de solicitação:** o programa **não** repete, porque cada tentativa pode gastar cota. Ele encerra com mensagem; aguarde e rode o comando de novo.
+-- **Tempo máximo de espera:** 250 minutos (a Receita informa até 240). Ao atingir, o programa encerra e o tíquete continua salvo.
++- **Escada de espera no token (`/token`) e no POST de solicitação.** Conta como erro o HTTP 429 (limite de requisições) e a falha de conexão ou de tempo (timeout):
++
++  | Erro | O que o programa faz |
++  |---|---|
++  | 1º | Espera 30 min e tenta de novo |
++  | 2º | Espera 240 min e tenta de novo |
++  | 3º | Para, com mensagem dizendo a partir de quando tentar de novo (dia e hora local) |
++
++  Durante a espera, o painel mostra a contagem regressiva; Ctrl+C encerra de forma limpa. Se a resposta trouxer `Retry-After` maior que a espera da escada, vale o `Retry-After`. Os tempos ficam em constantes no topo do `api_cbs.py`.
++- **HTTP 401, 403 e 404** no token ou no POST **não** repetem: o programa para na hora e explica a causa (401: credencial recusada; 403: sem permissão para esta API ou este CNPJ; 404: endereço errado em `CBS_BASE_URL`/`CBS_TOKEN_URL`). Outros erros HTTP também param sem repetir.
++- **Atenção:** repetir o POST depois de uma falha de conexão pode gastar cota, se a primeira tentativa tiver chegado à Receita sem a resposta voltar.
++- **Limite da API (HTTP 429) na situação ou no download:** continua como antes. O programa espera e tenta de novo; com `Retry-After`, respeita esse valor (nunca menos de 60 s); sem ele, espera 60, 120, 240 e 480 s, e depois 600 s em cada nova tentativa.
++- **Tempo máximo de espera:** 250 minutos (a Receita informa até 240), contados a partir do tíquete recebido. Ao atingir, o programa encerra e o tíquete continua salvo.
+ - **Ctrl+C** encerra de forma limpa. O tíquete fica salvo, e rodar o mesmo comando retoma de onde parou, sem gastar cota.
+ - `ERRO` ou `EXPIRADA`: o programa encerra com a mensagem da Receita, sem Traceback.
+ 
+@@ -84,7 +94,8 @@ Variáveis novas (opcionais) no `.env`:
+ | `CBS_INTERVALO_CONSULTA` | `60` | Segundos entre consultas de situação. Nunca abaixo de 30. |
+ | `CBS_DEBUG` | vazio | Com `1`, os erros mostram o traceback completo (sem isso aparecem só tipo, mensagem, arquivo/linha e causa). Pode conter dados do contribuinte: não envie a terceiros. |
+ | `CBS_MASCARAR_CHAVE` | vazio | Com `1`, mascara a chave da nota na tela dos relatórios (veja "Máscara na tela"). O CSV nunca mascara. |
+-| `CBS_ESPERA_TESTE` | vazio | **Só para o servidor falso.** Encurta as esperas reais para esse número de segundos. É ignorada se `CBS_BASE_URL` não for `127.0.0.1` ou `localhost`. |
++| `CBS_ESPERA_TESTE` | vazio | **Só para o servidor falso.** Encurta as esperas reais para esse número de segundos (inclusive a escada de 30/240 min e a pausa de 15 min do modo `todos`). É ignorada se `CBS_BASE_URL` não for `127.0.0.1` ou `localhost`. |
++| `CBS_LOG_SOLICITACOES` | `CODIGO/log_solicitacoes.csv` | Arquivo do registro local das solicitações (veja "Registro das solicitações"). Fora do Git. |
+ | `CBS_PASTA_EXCEL_DEBITOS` | `CODIGO/excel_debitos` | Onde o `converter_tabela.py` grava o Excel de débitos. Criada se não existir. Fora do Git. |
+ | `CBS_PASTA_EXCEL_CREDITOS` | `CODIGO/excel_creditos` | Onde o `converter_tabela.py` grava o Excel de créditos. Criada se não existir. Fora do Git. |
+ 
+@@ -96,6 +107,8 @@ Cenários do servidor falso (variável `MOCK_CENARIO`, definida no terminal do s
+ | `erro` / `expirada` | Termina com `ERRO` / `EXPIRADA` |
+ | `limite` | `/token` e `/v2/situacao` respondem HTTP 429 nas primeiras `MOCK_LIMITE_N` chamadas (padrão 2) e depois funcionam. `MOCK_LIMITE_RETRY_AFTER` envia o cabeçalho `Retry-After` |
+ | `limite_post` | O POST de solicitação responde sempre HTTP 429 |
++| `limite_post_n` | O POST responde HTTP 429 nas primeiras `MOCK_LIMITE_N` chamadas (padrão 2, débitos e créditos contados juntos) e depois funciona. Serve para testar a escada de espera |
++| `proibido_post` | O POST de solicitação responde HTTP 403 (sem permissão) |
+ | `vazio` | O arquivo de retorno vem com `apuracao: []` (nada novo na janela). O programa baixa, avisa "RETORNO VAZIO" e termina sem erro |
+ 
+ Exemplo de teste rápido do cenário `limite`:
+@@ -112,6 +125,13 @@ Com o servidor falso ligado, em outro terminal:
+     python CODIGO\api_cbs.py creditos
+ 
+ - Sem argumento, ou com `debitos`, o programa busca débitos, como antes. Qualquer outro valor é recusado.
++- **`todos`** busca débitos e depois créditos, com uma pausa de 15 minutos entre as duas solicitações (contagem regressiva no painel):
++
++      python CODIGO\api_cbs.py todos
++
++  - As duas confirmações `[s/N]` são pedidas no início, para a pausa não parar esperando resposta.
++  - Se o primeiro tipo falhar de vez, o segundo não é solicitado. O programa diz qual rodou e qual faltou (linha `[RESUMO]`).
++  - Sem pausa quando um dos dois só retoma um tíquete salvo (não há nova solicitação para espaçar).
+ - Os créditos vão para `CODIGO\json_api_creditos` (variável `CBS_PASTA_SAIDA_CREDITOS`), com nomes `creditos_cbs_<data>.json`.
+ - O tíquete de créditos fica em `tiquete_cbs_creditos.json`, separado do de débitos (`tiquete_cbs.json`). Um nunca é retomado pelo outro.
+ - Cada nova solicitação de créditos também pede confirmação `[s/N]` e gasta cota.
+@@ -133,8 +153,7 @@ Pontos ainda não confirmados na documentação:
+ - Um arquivo ilegível ou fora do formato vai para o caderno de ocorrências, e o programa continua.
+ - Crédito sem `apurado` ou sem `saldoCredor` (obrigatórios), ou com valor que não é número, aparece como `[PENDENTE]` e fica fora do total do PA.
+ - O relatório mostra, por PA, cada crédito com todos os campos e um total por PA.
+-- **Conferência informativa:** o relatório mostra a soma das partes de `apropriacao` ao lado do `apurado` e sinaliza quando são diferentes. A documentação não define essa igualdade: confirmar com o contador. Ela não bloqueia nada.
+-- A fórmula do saldo credor ainda não foi definida pela contabilidade; o programa não confere `saldoCredor`.
++- Os valores são os da API, sem conta do programa (fora o total por PA).
+ 
+ Resultado esperado com o servidor falso (`MOCK_CENARIO=sucesso`), conferido à mão:
+ 
+@@ -227,6 +246,18 @@ O banco guarda **só os JSON**, como vieram da API. O Excel nunca vai para o ban
+ - Sem `mysql-connector-python` nem `pymysql` instalados, o programa diz como instalar e sai com código 3.
+ - Ainda não foi testado contra um MySQL real.
+ 
++## Registro das solicitações
++
++Cada POST de solicitação (débitos ou créditos) acrescenta uma linha em `CODIGO\log_solicitacoes.csv` (variável `CBS_LOG_SOLICITACOES`). O arquivo só cresce: nada é apagado nem reescrito.
++
++- Formato: UTF-8 com BOM, separador `;`, abre direto no Excel.
++- Colunas: `data_hora` (hora local), `tipo` (`debitos`/`creditos`), `resultado` e `tiquete` (só os 8 primeiros caracteres).
++- `resultado`: `aceita`, `429`, `erro_conexao`, `401`, `403`, `404` ou `erro_outro`. Na escada de espera, cada tentativa vira uma linha.
++- Não grava NI, CNPJ nem chave de nota.
++- Retomar um tíquete salvo não gera linha, porque não há nova solicitação.
++- Se não conseguir gravar (arquivo aberto no Excel, sem permissão), mostra um aviso e o programa segue.
++- Fica fora do Git (`.gitignore`).
++
+ ## Máscara na tela
+ 
+ - Na tela (relatórios e caderno de ocorrências), `ni` e `niConsumidor` aparecem mascarados: ficam os 2 primeiros e os 2 últimos dígitos (`12345678` vira `12****78`; `12345678000100` vira `12**********00`). Vale também para o título "NI BASE" e para as ocorrências que citam NI.
+@@ -307,7 +338,7 @@ A API é a base. A mesma nota é identificada por chave + data de emissão.
+ - **Pendente:** falta dado obrigatório ou há valor que não é número.
+ - **Somente API** ou **somente contabilidade:** a nota existe em um lado só.
+ 
+-Campo opcional ausente vale zero. Saldo que não fecha gera um alerta. A fórmula usada é provisória: apurado - extinto - suspenso - inexigivel.
++Campo opcional ausente vale zero. O programa compara os campos da API com os da nota; não recalcula o `saldoDevedor` (vale o valor da API).
+ 
+ ## Teste no Piloto da CBS (Receita Federal)
+ 
+@@ -379,4 +410,4 @@ O retorno pode vir vazio se não houver documentos de teste processados.
+ 
+ ## Fora do escopo atual
+ 
+-Conciliação de créditos de CBS com notas da contabilidade (só a extração e a leitura existem) e fórmula do saldo credor. O banco de dados tem só a estrutura do backup dos JSON, ainda não testada contra um MySQL real.
++Conciliação de créditos de CBS com notas da contabilidade (só a extração e a leitura existem). O banco de dados tem só a estrutura do backup dos JSON, ainda não testada contra um MySQL real.
+diff --git a/.gitignore "b/.gitignore"
+index af9638a..c400f5b 100644
+--- a/.gitignore
++++ "b/.gitignore"	
+@@ -9,6 +9,7 @@ CODIGO/json_api_creditos/
+ CODIGO/relatorios/
+ CODIGO/excel_debitos/
+ CODIGO/excel_creditos/
++CODIGO/log_solicitacoes.csv
+ CODIGO/*.json
+ tiquete_cbs.json
+ tiquete_cbs_creditos.json
+diff --git a/.env.example "b/.env.example"
+index e6aa2fc..d996abd 100644
+--- a/.env.example
++++ "b/.env.example"	
+@@ -15,6 +15,8 @@ CBS_PASTA_EXCEL_CREDITOS=CODIGO/excel_creditos
+ # 1 = mascara a chave da nota na TELA (6 primeiros e 4 últimos caracteres). Vazio = chave completa.
+ # O CSV nunca mascara.
+ CBS_MASCARAR_CHAVE=
++# Registro local das solicitações (POST); só acrescenta linhas, sem NI/CNPJ/chave. Fora do Git.
++CBS_LOG_SOLICITACOES=CODIGO/log_solicitacoes.csv
+ 
+ # Configuração Banco de Dados MySQL (Backup e Auditoria CBS)
+ MYSQL_HOST=127.0.0.1
