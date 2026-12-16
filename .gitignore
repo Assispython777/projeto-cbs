@@ -6,6 +6,8 @@
 # Dados fiscais e estado local
 CODIGO/json_api/
 CODIGO/json_api_creditos/
+CODIGO/json_api_pagamentos/
+CODIGO/json_api_recolhimentos/
 CODIGO/relatorios/
 CODIGO/excel_debitos/
 CODIGO/excel_creditos/
@@ -13,6 +15,8 @@ CODIGO/log_solicitacoes.csv
 CODIGO/*.json
 tiquete_cbs.json
 tiquete_cbs_creditos.json
+tiquete_cbs_pagamentos.json
+tiquete_cbs_recolhimentos.json
 
 # Ambiente e IDE
 __pycache__/

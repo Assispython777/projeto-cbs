@@ -1,6 +1,6 @@
 # Projeto CBS
 
-Busca os débitos de CBS na API de apuração e compara com as notas da contabilidade. Também extrai e lista os créditos de CBS (a conciliação de créditos com notas ainda não existe). Os dois lados podem ser exportados em CSV para o contador.
+Busca os débitos de CBS na API de apuração e compara com as notas da contabilidade. Também extrai e lista os créditos de CBS (a conciliação de créditos com notas ainda não existe). Os dois lados podem ser exportados em CSV para o contador. Pagamentos e recolhimentos são só baixados e guardados em JSON (ainda sem leitor, CSV ou Excel).
 
 **Estágio:** testado apenas com o servidor falso incluído no projeto. Ainda não foi testado contra a Receita Federal.
 
@@ -62,7 +62,7 @@ O `pgtoAntecipado` é só exibido e comparado com a nota da contabilidade. Se vi
 
 ## As 5 etapas da extração
 
-O texto é o mesmo para débitos e créditos:
+O texto é o mesmo para os quatro tipos (débitos, créditos, pagamentos e recolhimentos):
 
     [1/5] Autenticando
     [2/5] Solicitando            (ou "Retomando tíquete salvo", sem gastar cota)
@@ -71,6 +71,7 @@ O texto é o mesmo para débitos e créditos:
     [5/5] Arquivo baixado e salvo com sucesso
 
 - No terminal, a linha da etapa 4 é atualizada no mesmo lugar.
+- Depois da etapa 5 aparece `Próxima consulta de <tipo>: até dd/mm/aaaa` (veja "Janela da consulta").
 - **Escada de espera no token (`/token`) e no POST de solicitação.** Conta como erro o HTTP 429 (limite de requisições) e a falha de conexão ou de tempo (timeout):
 
   | Erro | O que o programa faz |
@@ -79,7 +80,7 @@ O texto é o mesmo para débitos e créditos:
   | 2º | Espera 240 min e tenta de novo |
   | 3º | Para, com mensagem dizendo a partir de quando tentar de novo (dia e hora local) |
 
-  Durante a espera, o painel mostra a contagem regressiva; Ctrl+C encerra de forma limpa. Se a resposta trouxer `Retry-After` maior que a espera da escada, vale o `Retry-After`. Os tempos ficam em constantes no topo do `api_cbs.py`.
+  Durante a espera, o painel mostra a contagem regressiva; Ctrl+C encerra de forma limpa. Se a resposta trouxer `Retry-After` maior que a espera da escada, vale o `Retry-After`. Os tempos ficam em constantes no topo do `api_cbs.py`. No HTTP 429 do POST, a mensagem lembra que, se a causa for a cota diária, ela volta à meia-noite (horário de Brasília).
 - **HTTP 401, 403 e 404** no token ou no POST **não** repetem: o programa para na hora e explica a causa (401: credencial recusada; 403: sem permissão para esta API ou este CNPJ; 404: endereço errado em `CBS_BASE_URL`/`CBS_TOKEN_URL`). Outros erros HTTP também param sem repetir.
 - **Falha de conexão no POST de solicitação:** o programa separa o antes e o depois do envio.
   - **Antes de enviar** (conexão recusada, nome do servidor não encontrado, rede ou host inalcançável): o pedido não saiu da máquina, então segue a escada 30/240 min.
@@ -111,9 +112,9 @@ Cenários do servidor falso (variável `MOCK_CENARIO`, definida no terminal do s
 | `erro` / `expirada` | Termina com `ERRO` / `EXPIRADA` |
 | `limite` | `/token` e `/v2/situacao` respondem HTTP 429 nas primeiras `MOCK_LIMITE_N` chamadas (padrão 2) e depois funcionam. `MOCK_LIMITE_RETRY_AFTER` envia o cabeçalho `Retry-After` |
 | `limite_post` | O POST de solicitação responde sempre HTTP 429 |
-| `limite_post_n` | O POST responde HTTP 429 nas primeiras `MOCK_LIMITE_N` chamadas (padrão 2, débitos e créditos contados juntos) e depois funciona. Serve para testar a escada de espera |
+| `limite_post_n` | O POST responde HTTP 429 nas primeiras `MOCK_LIMITE_N` chamadas (padrão 2, todos os tipos contados juntos) e depois funciona. Serve para testar a escada de espera |
 | `proibido_post` | O POST de solicitação responde HTTP 403 (sem permissão) |
-| `vazio` | O arquivo de retorno vem com `apuracao: []` (nada novo na janela). O programa baixa, avisa "RETORNO VAZIO" e termina sem erro |
+| `vazio` | O arquivo de retorno vem com `apuracao: []` (nada novo na janela), em qualquer tipo. O programa baixa, avisa "RETORNO VAZIO" e termina sem erro |
 
 Exemplo de teste rápido do cenário `limite`:
 
@@ -128,22 +129,64 @@ Com o servidor falso ligado, em outro terminal:
 
     python CODIGO\api_cbs.py creditos
 
-- Sem argumento, ou com `debitos`, o programa busca débitos, como antes. Qualquer outro valor é recusado.
-- **`todos`** busca débitos e depois créditos, com uma pausa de 15 minutos entre as duas solicitações (contagem regressiva no painel):
+- Sem argumento, ou com `debitos`, o programa busca débitos, como antes. Os valores aceitos são `debitos`, `creditos`, `pagamentos`, `recolhimentos` e `todos`; qualquer outro é recusado.
+- **`todos`** busca os quatro tipos, nesta ordem: débitos, créditos, pagamentos e recolhimentos. Há uma pausa de 15 minutos antes de cada nova solicitação que vem depois de outra (contagem regressiva no painel):
 
       python CODIGO\api_cbs.py todos
 
-  - As duas confirmações `[s/N]` são pedidas no início, para a pausa não parar esperando resposta.
-  - Se o primeiro tipo falhar de vez, o segundo não é solicitado. O programa diz qual rodou e qual faltou (linha `[RESUMO]`).
-  - Sem pausa quando um dos dois só retoma um tíquete salvo (não há nova solicitação para espaçar).
+  - Todas as confirmações `[s/N]` são pedidas no início, para a pausa não parar esperando resposta.
+  - Se um tipo falhar de vez, os seguintes não são solicitados. O programa diz o que rodou e o que faltou (linha `[RESUMO]`).
+  - Tipo que só retoma um tíquete salvo não faz nova solicitação, então não tem pausa antes dele.
 - Os créditos vão para `CODIGO\json_api_creditos` (variável `CBS_PASTA_SAIDA_CREDITOS`), com nomes `creditos_cbs_<data>.json`.
 - O tíquete de créditos fica em `tiquete_cbs_creditos.json`, separado do de débitos (`tiquete_cbs.json`). Um nunca é retomado pelo outro.
 - Cada nova solicitação de créditos também pede confirmação `[s/N]` e gasta cota.
+- Cada tipo precisa de uma pasta própria. Se duas variáveis de pasta apontarem para o mesmo lugar, o programa para antes de qualquer chamada (código 2).
 
-Pontos ainda não confirmados na documentação:
+Ponto ainda não confirmado na documentação: o fluxo de situação e download de créditos, pagamentos e recolhimentos foi assumido igual ao de débitos (para créditos, já confirmado em teste real).
 
-- O fluxo de situação e download de créditos foi assumido igual ao de débitos.
-- O limite de 4 chamadas por credencial e por API foi aplicado a créditos como uma API separada.
+## Pagamentos e recolhimentos (só baixar e guardar)
+
+    python CODIGO\api_cbs.py pagamentos
+    python CODIGO\api_cbs.py recolhimentos
+
+O programa faz a solicitação (`POST /v2/pagamentos/{cnpj}` ou `POST /v2/recolhimentos/{cnpj}`), espera, baixa e guarda o JSON. Situação, download, tíquete, escada de espera, registro e retomada funcionam como em débitos. Ainda não há leitor, CSV nem Excel para esses dois tipos, e o `converter_tabela.py todos` continua só com débitos e créditos.
+
+| | Pagamentos | Recolhimentos |
+|---|---|---|
+| Pasta (padrão) | `CODIGO\json_api_pagamentos` | `CODIGO\json_api_recolhimentos` |
+| Variável da pasta | `CBS_PASTA_SAIDA_PAGAMENTOS` | `CBS_PASTA_SAIDA_RECOLHIMENTOS` |
+| Arquivo do tíquete | `tiquete_cbs_pagamentos.json` | `tiquete_cbs_recolhimentos.json` |
+| Nome do arquivo | `pagamentos_cbs_<data>.json` | `recolhimentos_cbs_<data>.json` |
+
+Pastas e tíquetes ficam fora do Git.
+
+Estrutura do retorno (a raiz é igual à de débitos: `tiqueteSolicitacao`, `ni`, `niConsumidor`, `geradoEm`, `apuracao`):
+
+- `apuracao[]`: `dataArrecadacao` (AAAA-MM-DD) e a lista `pagamentos[]`. **Em recolhimentos a lista também se chama `pagamentos`.**
+- `pagamentos[]`: `numeroDARF` (17 dígitos), `tipo` (1 = RAD, 2 = PCONT) e `composicao[]`. Na API de pagamentos, RAD traz também `niAdquirente` e PCONT traz `niContribuinte`. Em recolhimentos só existe o tipo 1, sem esses dois campos.
+- `composicao[]`: `sequencial`, `pa` (MM/AAAA), `vencimento`, `principal`, `multa`, `juros` e `total`. Em recolhimentos há também `niFornecedor` (obrigatório) e `chaveDFE` (opcional). Em pagamentos do tipo RAD, `niContribuinte` e `chaveDFE` são opcionais.
+
+Com o servidor falso, a tela mostra `2 apuração(ões) e 3 item(ns) de pagamentos` e `1 apuração(ões) e 2 item(ns) de recolhimentos`.
+
+## Cota diária
+
+Regra oficial: **4 solicitações por dia, por credencial e por API**. Débitos, créditos, pagamentos e recolhimentos têm cotas separadas. A cota zera à meia-noite; a documentação não diz o fuso, e o programa trata como horário de Brasília.
+
+- Antes de cada nova solicitação, a confirmação `[s/N]` mostra quantas solicitações daquele tipo constam **hoje** no registro (`log_solicitacoes.csv`), contando os resultados `aceita` e `erro_incerto`.
+- Essa contagem é só o registro **desta máquina**: solicitações feitas com a mesma credencial em outro computador ou programa não aparecem.
+- Com 4 ou mais, aparece um aviso forte, mas o programa não bloqueia: a decisão é de quem está rodando.
+- Registro ausente, vazio ou ilegível não para o programa.
+- Retomar um tíquete salvo não gasta cota.
+
+## Janela da consulta
+
+Regra oficial: cada consulta traz o que foi incluído ou atualizado desde a última consulta concluída, **limitado aos últimos 8 dias, contando o dia de hoje**. Exemplo oficial: uma consulta em 29/09 alcança desde 22/09 às 00:00. Sem consulta concluída nos últimos 3 meses, a janela começa no dia 1º do mês corrente.
+
+- A última consulta é o maior `geradoEm` dos JSON já salvos na pasta do tipo (um arquivo com `apuracao: []` também conta), convertido para o horário de Brasília (UTC-3).
+- **Antes da confirmação**, o programa mostra a data da última consulta e o início da janela de hoje. Se a última consulta for anterior a esse início, aparece um `[AVISO DE JANELA]` com o intervalo que pode não vir.
+- Pasta vazia ou inexistente: o programa diz que é a primeira consulta e que a janela começa no dia 1º do mês.
+- JSON ilegível na pasta: aviso, e o arquivo é ignorado no cálculo. O alerta nunca impede a consulta.
+- **Depois do download**: `Próxima consulta de <tipo>: até dd/mm/aaaa` (data da consulta + 7 dias). Consultando até essa data, nada fica de fora.
 
 ## Ler os créditos baixados
 
@@ -252,15 +295,16 @@ O banco guarda **só os JSON**, como vieram da API. O Excel nunca vai para o ban
 
 ## Registro das solicitações
 
-Cada POST de solicitação (débitos ou créditos) acrescenta uma linha em `CODIGO\log_solicitacoes.csv` (variável `CBS_LOG_SOLICITACOES`). O arquivo só cresce: nada é apagado nem reescrito.
+Cada POST de solicitação (débitos, créditos, pagamentos ou recolhimentos) acrescenta uma linha em `CODIGO\log_solicitacoes.csv` (variável `CBS_LOG_SOLICITACOES`). O arquivo só cresce: nada é apagado nem reescrito.
 
 - Formato: UTF-8 com BOM, separador `;`, abre direto no Excel.
-- Colunas: `data_hora` (hora local), `tipo` (`debitos`/`creditos`), `resultado` e `tiquete` (só os 8 primeiros caracteres).
+- Colunas: `data_hora` (hora local), `tipo` (`debitos`, `creditos`, `pagamentos` ou `recolhimentos`), `resultado` e `tiquete` (só os 8 primeiros caracteres).
 - `resultado`: `aceita`, `429`, `erro_conexao` (falha antes de enviar), `erro_incerto` (falha depois de enviar; não repete), `401`, `403`, `404` ou `erro_outro`. Na escada de espera, cada tentativa vira uma linha.
 - Não grava NI, CNPJ nem chave de nota.
 - Retomar um tíquete salvo não gera linha, porque não há nova solicitação.
 - Se não conseguir gravar (arquivo aberto no Excel, sem permissão), mostra um aviso e o programa segue.
 - Fica fora do Git (`.gitignore`).
+- É dele que sai a contagem do dia mostrada na confirmação (veja "Cota diária").
 
 ## Máscara na tela
 
@@ -287,7 +331,7 @@ Resumo em uma frase por campo. Antes de usar em decisão contábil, confira na d
 
 | Campo | Significado |
 |---|---|
-| `origem` | O que gerou o registro (0 NORMAL, devoluções, cancelamentos, perecimento no transporte, nota de crédito de multa e juros). Aparece como "código - nome". |
+| `origem` | O que gerou o registro (0 NORMAL, 20 a 29 devoluções, 30 a 34 cancelamentos, 50 a 56 perecimento no transporte). Aparece como "código - nome"; código fora da tabela aparece como `DESCONHECIDO (codigo X)`. |
 | `documento` | Modelo do documento fiscal (55 NF-e, 57 CT-e, 65 NFC-e, 91 NFS-e etc.). Aparece como "código - nome". |
 | `chave` | Chave de acesso do documento fiscal (até 100 caracteres). |
 | `emissao` | Data e hora de emissão do documento. Junto com a chave, identifica o débito; nos créditos, a identidade é chave + emissão + origem. |
@@ -390,7 +434,7 @@ Salve em `CODIGO\notas_contabilidade` os arquivos `.json` correspondentes aos do
 
     python CODIGO\api_cbs.py
 
-Digite `s` somente se for realmente solicitar. Cada nova solicitação gasta cota (limite de 4 por credencial e por API).
+Digite `s` somente se for realmente solicitar. Cada nova solicitação gasta cota (limite de 4 por dia, por credencial e por API; veja "Cota diária").
 
 **6. Se o processamento demorar**
 
@@ -414,4 +458,4 @@ O retorno pode vir vazio se não houver documentos de teste processados.
 
 ## Fora do escopo atual
 
-Conciliação de créditos de CBS com notas da contabilidade (só a extração e a leitura existem). O banco de dados tem só a estrutura do backup dos JSON, ainda não testada contra um MySQL real.
+Conciliação de créditos de CBS com notas da contabilidade (só a extração e a leitura existem). Leitura, CSV e Excel de pagamentos e recolhimentos (só o download existe). O banco de dados tem só a estrutura do backup dos JSON, ainda não testada contra um MySQL real.

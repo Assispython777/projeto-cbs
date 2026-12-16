@@ -1,8 +1,8 @@
 """
 Tabelas de códigos e formatação compartilhadas por ler_debito.py e ler_credito.py.
 
-Os nomes vêm da documentação da API de apuração da CBS (débitos). Os créditos usam
-os mesmos códigos de origem. Código fora das tabelas aparece como DESCONHECIDO.
+Os nomes vêm da documentação da API de apuração da CBS (versão de 11/12/2026). Débitos e
+créditos usam os mesmos códigos de origem. Código fora das tabelas aparece como DESCONHECIDO.
 """
 from collections.abc import Iterable
 from decimal import Decimal
@@ -17,23 +17,26 @@ ORIGENS: dict[int, str] = {
     20: "DEVOLUCAO_POR_PCONT",
     21: "DEVOLUCAO_POR_RAD",
     22: "DEVOLUCAO_POR_CREDITO",
+    23: "DEVOLUCAO_POR_RECUSA_TOTAL_POR_PCONT",
+    24: "DEVOLUCAO_POR_RECUSA_TOTAL_POR_RAD",
+    25: "DEVOLUCAO_POR_RECUSA_TOTAL_POR_CREDITO",
+    26: "DEVOLUCAO_POR_APROPRIADO_NA_CRIACAO",
+    27: "DEVOLUCAO_POR_RECUSA_TOTAL_POR_APROPRIADO_NA_CRIACAO",
+    28: "DEVOLUCAO_POR_CREDITO_PIS_COFINS",
+    29: "DEVOLUCAO_POR_RECUSA_TOTAL_POR_CREDITO_PIS_COFINS",
     30: "CANCELAMENTO_CREDITO",
     31: "CANCELAMENTO_RAD",
     32: "CANCELAMENTO_PCONT",
+    33: "CANCELAMENTO_POR_APROPRIADO_NA_CRIACAO",
+    34: "CANCELAMENTO_POR_CREDITO_PIS_COFINS",
     50: "PERECIMENTO_TRANSPORTE_FOB",
     51: "PERECIMENTO_TRANSPORTE_CIF",
     52: "DEVOLUCAO_PERECIMENTO_TRANSPORTE_CIF_POR_PCONT",
     53: "DEVOLUCAO_PERECIMENTO_TRANSPORTE_CIF_POR_RAD",
     54: "DEVOLUCAO_PERECIMENTO_TRANSPORTE_CIF_POR_CREDITO",
-    55: "NOTA_CREDITO_MULTA_JUROS",
+    55: "DEVOLUCAO_PERECIMENTO_TRANSPORTE_CIF_POR_APROPRIADO_NA_CRIACAO",
+    56: "DEVOLUCAO_PERECIMENTO_TRANSPORTE_CIF_POR_CREDITO_PIS_COFINS",
 }
-
-# Faixas descritas na documentação de créditos, para código sem nome próprio na tabela.
-FAIXAS_ORIGEM: tuple[tuple[int, int, str], ...] = (
-    (20, 22, "devolução"),
-    (30, 32, "cancelamento"),
-    (50, 54, "perecimento no transporte"),
-)
 
 # Modelo do documento fiscal (campo "documento").
 DOCUMENTOS: dict[int, str] = {
@@ -41,15 +44,17 @@ DOCUMENTOS: dict[int, str] = {
     57: "CT-e",
     62: "NFCOM",
     63: "BP-e",
-    64: "GTV-e",
+    64: "GTV-e",  # não consta na lista oficial de 11/12/2026; mantido
     65: "NFC-e",
     66: "NF3-e",
     67: "CT-e OS",
+    83: "BP-e TA",
     91: "NFS-e",
     92: "NFS-e Via",
     93: "BP-e TM",
-    94: "DERE",
+    94: "DERE",  # não consta na lista oficial de 11/12/2026; mantido
     97: "CT-e Simplificado",
+    98: "PUC",
 }
 
 TAMANHO_TIQUETE_EXIBIDO = 8
@@ -117,13 +122,7 @@ def descrever_codigo(valor: Any, tabela: dict[int, str]) -> str:
 
 
 def descrever_origem(valor: Any) -> str:
-    texto = descrever_codigo(valor, ORIGENS)
-    codigo = codigo_inteiro(valor)
-    if codigo is not None and codigo not in ORIGENS:
-        for inicio, fim, faixa in FAIXAS_ORIGEM:
-            if inicio <= codigo <= fim:
-                return f"{codigo} - {faixa}"
-    return texto
+    return descrever_codigo(valor, ORIGENS)
 
 
 def descrever_documento(valor: Any) -> str:

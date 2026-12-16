@@ -43,7 +43,7 @@ _SOLICITACOES: dict[str, dict[str, object]] = {}
 # MOCK_LIMITE_RETRY_AFTER (opcional) envia o cabeçalho Retry-After com esse valor.
 # MOCK_CENARIO=limite_post: o POST de solicitação sempre responde HTTP 429.
 # MOCK_CENARIO=limite_post_n: o POST responde HTTP 429 nas primeiras MOCK_LIMITE_N chamadas
-# (padrão 2, contando débitos e créditos juntos) e depois funciona (teste da escada 30/240 min).
+# (padrão 2, contando todos os tipos juntos) e depois funciona (teste da escada 30/240 min).
 # MOCK_CENARIO=proibido_post: o POST de solicitação responde HTTP 403 (sem permissão).
 # MOCK_CENARIO=vazio: o arquivo de retorno vem com "apuracao": [] (janela sem novidades; não é erro).
 _CHAMADAS_LIMITADAS: dict[str, int] = {"token": 0, "situacao": 0, "post": 0}
@@ -217,6 +217,164 @@ def _gerar_payload_creditos_mock(cnpj_base: str, tiquete: str) -> dict[str, obje
     }
 
 
+def _gerar_payload_pagamentos_mock(cnpj_base: str, tiquete: str) -> dict[str, object]:
+    """
+    Gera retorno de pagamentos com DADOS INVENTADOS, na estrutura documentada (11/12/2026):
+    apuracao[]: dataArrecadacao e pagamentos[]; pagamentos[]: numeroDARF (17 dígitos),
+    tipo (1 = RAD, 2 = PCONT) e composicao[]. RAD traz niAdquirente; PCONT traz niContribuinte.
+    composicao[]: sequencial, pa, vencimento, principal, multa, juros, total; em RAD,
+    niContribuinte e chaveDFE são opcionais.
+    Esperado: 2 apurações e 3 pagamentos.
+    """
+    agora_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "tiqueteSolicitacao": tiquete,
+        "ni": cnpj_base,
+        "niConsumidor": f"{cnpj_base}000100",
+        "geradoEm": agora_iso,
+        "apuracao": [
+            {
+                "dataArrecadacao": "2026-11-25",
+                "pagamentos": [
+                    {
+                        # RAD com os campos opcionais da composição preenchidos.
+                        "numeroDARF": "07202611250000001",
+                        "tipo": 1,
+                        "niAdquirente": "98765432000188",
+                        "composicao": [
+                            {
+                                "sequencial": 1,
+                                "pa": "10/2026",
+                                "vencimento": "2026-11-25",
+                                "principal": 120.00,
+                                "multa": 0.00,
+                                "juros": 0.00,
+                                "total": 120.00,
+                                "niContribuinte": f"{cnpj_base}000100",
+                                "chaveDFE": "35261012345678000199550010000003011000003015",
+                            },
+                        ],
+                    },
+                    {
+                        # PCONT com duas parcelas na composição.
+                        "numeroDARF": "07202611250000002",
+                        "tipo": 2,
+                        "niContribuinte": f"{cnpj_base}000100",
+                        "composicao": [
+                            {
+                                "sequencial": 1,
+                                "pa": "10/2026",
+                                "vencimento": "2026-11-25",
+                                "principal": 300.00,
+                                "multa": 0.00,
+                                "juros": 0.00,
+                                "total": 300.00,
+                            },
+                            {
+                                "sequencial": 2,
+                                "pa": "09/2026",
+                                "vencimento": "2026-10-26",
+                                "principal": 50.00,
+                                "multa": 1.65,
+                                "juros": 0.50,
+                                "total": 52.15,
+                            },
+                        ],
+                    },
+                ],
+            },
+            {
+                "dataArrecadacao": "2026-11-26",
+                "pagamentos": [
+                    {
+                        # RAD sem os campos opcionais da composição.
+                        "numeroDARF": "07202611260000003",
+                        "tipo": 1,
+                        "niAdquirente": "11222333000144",
+                        "composicao": [
+                            {
+                                "sequencial": 1,
+                                "pa": "10/2026",
+                                "vencimento": "2026-11-25",
+                                "principal": 75.00,
+                                "multa": 0.25,
+                                "juros": 0.00,
+                                "total": 75.25,
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+
+
+def _gerar_payload_recolhimentos_mock(cnpj_base: str, tiquete: str) -> dict[str, object]:
+    """
+    Gera retorno de recolhimentos com DADOS INVENTADOS, na estrutura documentada (11/12/2026).
+    A lista dentro de apuracao[] também se chama "pagamentos". Só existe tipo 1, sem
+    niAdquirente e sem niContribuinte. Na composição, niFornecedor é obrigatório e chaveDFE opcional.
+    Esperado: 1 apuração e 2 pagamentos.
+    """
+    agora_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "tiqueteSolicitacao": tiquete,
+        "ni": cnpj_base,
+        "niConsumidor": f"{cnpj_base}000100",
+        "geradoEm": agora_iso,
+        "apuracao": [
+            {
+                "dataArrecadacao": "2026-11-27",
+                "pagamentos": [
+                    {
+                        "numeroDARF": "07202611270000004",
+                        "tipo": 1,
+                        "composicao": [
+                            {
+                                "sequencial": 1,
+                                "pa": "10/2026",
+                                "vencimento": "2026-11-25",
+                                "principal": 40.00,
+                                "multa": 0.40,
+                                "juros": 0.10,
+                                "total": 40.50,
+                                "niFornecedor": "55666777000199",
+                                "chaveDFE": "35261055666777000199550010000004011000004015",
+                            },
+                        ],
+                    },
+                    {
+                        # Sem chaveDFE (opcional).
+                        "numeroDARF": "07202611270000005",
+                        "tipo": 1,
+                        "composicao": [
+                            {
+                                "sequencial": 1,
+                                "pa": "10/2026",
+                                "vencimento": "2026-11-25",
+                                "principal": 90.00,
+                                "multa": 0.00,
+                                "juros": 0.00,
+                                "total": 90.00,
+                                "niFornecedor": "55666777000199",
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+
+
+# Tipos com POST próprio (/v2/{tipo}/{cnpj}) e o gerador do retorno de cada um.
+GERADORES_POR_TIPO = {
+    "debitos": _gerar_payload_debitos_mock,
+    "creditos": _gerar_payload_creditos_mock,
+    "pagamentos": _gerar_payload_pagamentos_mock,
+    "recolhimentos": _gerar_payload_recolhimentos_mock,
+}
+
+
 class MockCBSHandler(BaseHTTPRequestHandler):
     """Simulador local da API V2 da Apuração Assistida da CBS (Receita Federal)."""
 
@@ -304,15 +462,11 @@ class MockCBSHandler(BaseHTTPRequestHandler):
             self._handle_token()
             return
 
-        if rota.startswith("/v2/debitos/"):
-            cnpj_base = rota.removeprefix("/v2/debitos/").strip()
-            self._handle_solicitar_debitos(cnpj_base)
-            return
-
-        if rota.startswith("/v2/creditos/"):
-            cnpj_base = rota.removeprefix("/v2/creditos/").strip()
-            self._handle_solicitar(cnpj_base, "creditos")
-            return
+        for tipo in GERADORES_POR_TIPO:
+            prefixo = f"/v2/{tipo}/"
+            if rota.startswith(prefixo):
+                self._handle_solicitar(rota.removeprefix(prefixo).strip(), tipo)
+                return
 
         self._enviar_json(
             404,
@@ -382,9 +536,6 @@ class MockCBSHandler(BaseHTTPRequestHandler):
             },
         )
 
-    def _handle_solicitar_debitos(self, cnpj_base: str) -> None:
-        self._handle_solicitar(cnpj_base, "debitos")
-
     def _handle_solicitar(self, cnpj_base: str, tipo: str) -> None:
         if not self._validar_bearer_token():
             self._enviar_json(
@@ -442,10 +593,8 @@ class MockCBSHandler(BaseHTTPRequestHandler):
         if cenario_forcado == "vazio":
             payload_retorno = _gerar_payload_vazio_mock(cnpj_base, tiquete)
             cenario_forcado = "sucesso"  # o processamento termina normalmente; só o conteúdo é vazio
-        elif tipo == "creditos":
-            payload_retorno = _gerar_payload_creditos_mock(cnpj_base, tiquete)
         else:
-            payload_retorno = _gerar_payload_debitos_mock(cnpj_base, tiquete)
+            payload_retorno = GERADORES_POR_TIPO[tipo](cnpj_base, tiquete)
 
         with _LOCK:
             _SOLICITACOES[tiquete] = {
