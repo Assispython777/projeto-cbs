@@ -9,16 +9,21 @@ from pathlib import Path
 import sys
 from typing import Any, Literal
 
-from cbs_csv import celula_texto, escrever_csv, ler_opcao_csv, pasta_relatorios
+from cbs_csv import celula_identificador, celula_texto, escrever_csv, ler_opcao_csv, pasta_relatorios
 from cbs_tabelas import (
     chave_ordenacao_pa,
+    codigo_para_celula,
     descrever_documento,
     descrever_origem,
     exibir_chave,
     exibir_identificador_ocorrencia,
     formatar_decimal_br,
+    limpar_ni,
+    listar_codigos_desconhecidos,
     mascarar_identificador,
     mascarar_nis_no_texto,
+    nome_documento,
+    nome_origem,
     resumir_tiquete,
     texto_ou_ausente,
 )
@@ -46,7 +51,8 @@ CAMPOS_CBS_EXIBICAO: tuple[str, ...] = (
 )
 COLUNAS_CSV_DEBITOS: list[str] = [
     "arquivo", "pa", "tiqueteSolicitacao", "ni", "niConsumidor", "geradoEm",
-    "origem", "documento", "chave", "emissao", "registro", "atualizacao",
+    "origem", "origem_nome", "documento", "documento_nome",
+    "chave", "emissao", "registro", "atualizacao",
     *(f"cbs.{campo}" for campo in CAMPOS_CBS_EXIBICAO),
     "campos_extras",
 ]
@@ -146,12 +152,12 @@ class ResultadoConciliacao:
 
 
 def _extrair_ni_base(ni: str | None) -> str | None:
-    """Extrai os 8 primeiros dígitos (raiz do CNPJ) para comparação entre API e Contabilidade."""
+    """Extrai os 8 primeiros caracteres (raiz do CNPJ, com ou sem letras) para comparar API e Contabilidade."""
     if not ni or not ni.strip():
         return None
-    digitos = "".join(ch for ch in ni if ch.isdigit())
-    if len(digitos) >= 8:
-        return digitos[:8]
+    ni_limpo = limpar_ni(ni)
+    if len(ni_limpo) >= 8:
+        return ni_limpo[:8]
     return None
 
 
@@ -265,7 +271,7 @@ def resolver_e_filtrar_ni(
     list[ArquivoDescartado],
 ]:
     """
-    Define o NI base de referência (8 primeiros dígitos) EXCLUSIVAMENTE a partir
+    Define o NI base de referência (8 primeiros caracteres) EXCLUSIVAMENTE a partir
     dos arquivos da API e descarta qualquer arquivo cujo NI base divirja.
     """
     ocorrencias: list[Ocorrencia] = []
@@ -283,7 +289,7 @@ def resolver_e_filtrar_ni(
                 severidade=Severidade.ERRO,
                 tipo="ni_ausente_api",
                 identificador=None,
-                detalhe="Nenhum arquivo da API informou um 'ni' válido (mínimo 8 dígitos) para referência.",
+                detalhe="Nenhum arquivo da API informou um 'ni' válido (mínimo 8 caracteres) para referência.",
             )
         )
         for arq in arquivos_api:
@@ -292,7 +298,7 @@ def resolver_e_filtrar_ni(
                     origem=arq.origem,
                     categoria="API",
                     tipo="ni_ausente_api",
-                    motivo="Arquivo sem 'ni' válido de 8 dígitos para estabelecer referência.",
+                    motivo="Arquivo sem 'ni' válido de 8 caracteres para estabelecer referência.",
                 )
             )
         return None, [], [], ocorrencias, descartados
@@ -598,6 +604,18 @@ def ler_arquivo_json(
                     )
                 )
                 continue
+
+            # Código fora das tabelas vira pendência (aviso), mas o débito continua no processamento.
+            for tipo_desconhecido, motivo in listar_codigos_desconhecidos(debito):
+                ocorrencias.append(
+                    Ocorrencia(
+                        origem=origem,
+                        severidade=Severidade.AVISO,
+                        tipo=tipo_desconhecido,
+                        identificador=f"{chave_limpa}|{emissao_limpa}",
+                        detalhe=motivo,
+                    )
+                )
 
             extras_debito = [f"debito.{k}" for k in debito if k not in CAMPOS_DEBITO_DOC]
             cbs_bruto = debito.get("cbs")
@@ -933,12 +951,14 @@ def _linhas_csv_debitos(
             "arquivo": arq.caminho.name if arq else str(debito.get("_origem", "")),
             "pa": celula_texto(debito.get("pa")),
             "tiqueteSolicitacao": resumir_tiquete(arq.tiquete) if arq else "ausente",
-            "ni": celula_texto(arq.ni if arq else None),
-            "niConsumidor": celula_texto(arq.ni_consumidor if arq else None),
+            "ni": celula_identificador(arq.ni if arq else None),
+            "niConsumidor": celula_identificador(arq.ni_consumidor if arq else None),
             "geradoEm": celula_texto(arq.gerado_em_texto if arq else None),
-            "origem": descrever_origem(debito.get("origem")),
-            "documento": descrever_documento(debito.get("documento")),
-            "chave": celula_texto(debito.get("chave")),
+            "origem": celula_texto(codigo_para_celula(debito.get("origem"))),
+            "origem_nome": nome_origem(debito.get("origem")),
+            "documento": celula_texto(codigo_para_celula(debito.get("documento"))),
+            "documento_nome": nome_documento(debito.get("documento")),
+            "chave": celula_identificador(debito.get("chave")),
             "emissao": celula_texto(debito.get("emissao")),
             "registro": celula_texto(debito.get("registro")),
             "atualizacao": celula_texto(debito.get("atualizacao")),

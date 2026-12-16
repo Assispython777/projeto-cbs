@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS cbs_json_arquivo (
     -- De qual pasta o arquivo veio: CBS_PASTA_SAIDA (débitos) ou CBS_PASTA_SAIDA_CREDITOS (créditos).
     tipo                ENUM('debitos', 'creditos') NOT NULL,
 
-    -- 8 primeiros dígitos do campo "ni" do arquivo (raiz do CNPJ). Nulo se o arquivo não trouxer.
+    -- 8 primeiros caracteres (letras ou números) do campo "ni" do arquivo (raiz do CNPJ). Nulo se o arquivo não trouxer.
     ni_base             CHAR(8) NULL,
 
     -- Campo "tiqueteSolicitacao" do arquivo, completo.

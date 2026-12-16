@@ -423,12 +423,12 @@ class MockCBSHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if not (cnpj_base.isdigit() and len(cnpj_base) == 8):
+        if not (cnpj_base.isascii() and cnpj_base.isalnum() and len(cnpj_base) == 8):
             self._enviar_json(
                 400,
                 {
                     "codigoErro": "CNPJ_INVALIDO",
-                    "mensagemErro": "Informe o CNPJ base com exatamente 8 dígitos numéricos.",
+                    "mensagemErro": "Informe o CNPJ base com exatamente 8 caracteres (letras ou números).",
                 },
             )
             return

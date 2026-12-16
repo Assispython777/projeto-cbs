@@ -35,8 +35,8 @@ def pasta_relatorios(raiz: Path) -> Path:
 def celula_texto(valor: Any) -> str:
     """
     Texto seguro para o Excel:
-    - valor só com dígitos (chave, ni, niConsumidor) vai como ="..." para não
-      virar número em notação científica nem perder zeros à esquerda;
+    - valor só com dígitos vai como ="..." para não virar número em notação
+      científica nem perder zeros à esquerda;
     - texto que começa com =, + ou @ ganha um apóstrofo, para não ser lido como fórmula.
     """
     if valor is None:
@@ -47,6 +47,17 @@ def celula_texto(valor: Any) -> str:
     if texto[:1] in ("=", "+", "@"):
         return "'" + texto
     return texto
+
+
+def celula_identificador(valor: Any) -> str:
+    """
+    chave, ni e niConsumidor: sempre ="...", com ou sem letras. Sem isso, um
+    identificador como 12E45 viraria número em notação científica no Excel.
+    """
+    if valor is None or str(valor) == "":
+        return ""
+    texto = str(valor).replace('"', '""')  # aspas dobradas: o valor nunca sai de dentro do texto
+    return f'="{texto}"'
 
 
 def escrever_csv(

@@ -19,17 +19,21 @@ import re
 import sys
 from typing import Any
 
-from cbs_csv import celula_texto, escrever_csv, ler_opcao_csv, pasta_relatorios
+from cbs_csv import celula_identificador, celula_texto, escrever_csv, ler_opcao_csv, pasta_relatorios
 from cbs_tabelas import (
     chave_ordenacao_pa,
     codigo_inteiro,
+    codigo_para_celula,
     descrever_documento,
     descrever_origem,
     exibir_chave,
     exibir_identificador_ocorrencia,
     formatar_decimal_br,
+    listar_codigos_desconhecidos,
     mascarar_identificador,
     mascarar_nis_no_texto,
+    nome_documento,
+    nome_origem,
     resumir_tiquete,
     texto_ou_ausente,
 )
@@ -95,7 +99,8 @@ Identificador = tuple[str, str, str]
 
 COLUNAS_CSV_CREDITOS: list[str] = [
     "arquivo", "pa", "tiqueteSolicitacao", "ni", "niConsumidor", "geradoEm",
-    "origem", "documento", "chave", "emissao", "registro", "atualizacao",
+    "origem", "origem_nome", "documento", "documento_nome",
+    "chave", "emissao", "registro", "atualizacao",
     *NOMES_CBS,
     "pendencias", "campos_extras",
 ]
@@ -310,6 +315,8 @@ def ler_arquivo_creditos(caminho: Path, origem: str) -> tuple[ArquivoCreditos | 
                                                id_texto, Severidade.AVISO))
 
             valores, valores_brutos, pendencias, extras_cbs = analisar_cbs(bruto.get("cbs"))
+            # Código fora das tabelas também é pendência; o programa continua.
+            pendencias.extend(motivo for _, motivo in listar_codigos_desconhecidos(bruto))
             extras = [f"credito.{k}" for k in bruto if k not in CAMPOS_CREDITO_DOC] + extras_cbs
             arquivo.extras.extend(extras)
 
@@ -363,7 +370,7 @@ def filtrar_ni(arquivos: list[ArquivoCreditos]) -> tuple[str | None, list[Arquiv
     """Mantém só os arquivos do NI base mais frequente; os demais vão para pendências."""
     bases = [b for arq in arquivos if (b := _extrair_ni_base(arq.ni)) is not None]
     if not bases:
-        return None, [], [_ocorrencia(arq.origem, "ni_invalido", "NI sem 8 dígitos; arquivo ignorado.")
+        return None, [], [_ocorrencia(arq.origem, "ni_invalido", "NI sem 8 caracteres; arquivo ignorado.")
                           for arq in arquivos]
     referencia = Counter(bases).most_common(1)[0][0]
     validos: list[ArquivoCreditos] = []
@@ -513,7 +520,7 @@ def exibir_relatorio_creditos(
 
 
 def coletar_nis(arquivos: list[ArquivoCreditos]) -> set[str]:
-    """NIs lidos (completo, base de 8 dígitos e niConsumidor), para mascarar na tela."""
+    """NIs lidos (completo, base de 8 caracteres e niConsumidor), para mascarar na tela."""
     nis: set[str] = set()
     for arq in arquivos:
         for valor in (arq.ni, _extrair_ni_base(arq.ni), arq.ni_consumidor):
@@ -531,12 +538,14 @@ def linhas_csv_creditos(base: BaseCreditos) -> list[dict[str, str]]:
             "arquivo": arq.caminho.name,
             "pa": celula_texto(c.pa),
             "tiqueteSolicitacao": resumir_tiquete(arq.tiquete),
-            "ni": celula_texto(arq.ni),
-            "niConsumidor": celula_texto(arq.ni_consumidor),
+            "ni": celula_identificador(arq.ni),
+            "niConsumidor": celula_identificador(arq.ni_consumidor),
             "geradoEm": celula_texto(arq.gerado_em_texto),
-            "origem": descrever_origem(c.bruto.get("origem")),
-            "documento": descrever_documento(c.bruto.get("documento")),
-            "chave": celula_texto(c.identificador[0]),   # CSV: chave sempre completa
+            "origem": celula_texto(codigo_para_celula(c.bruto.get("origem"))),
+            "origem_nome": nome_origem(c.bruto.get("origem")),
+            "documento": celula_texto(codigo_para_celula(c.bruto.get("documento"))),
+            "documento_nome": nome_documento(c.bruto.get("documento")),
+            "chave": celula_identificador(c.identificador[0]),   # CSV: chave sempre completa
             "emissao": celula_texto(c.identificador[1]),
             "registro": celula_texto(c.bruto.get("registro")),
             "atualizacao": celula_texto(c.bruto.get("atualizacao")),

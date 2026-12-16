@@ -19,6 +19,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
+from cbs_tabelas import limpar_ni
+
 T = TypeVar("T")
 
 # Ritmo das consultas e tratamento de HTTP 429 (limite de requisições).
@@ -152,16 +154,16 @@ def _listar_campos(resp: dict[str, Any]) -> str:
 
 def mascarar_cnpj(cnpj: str) -> str:
     """Mostra só o início e o fim do CNPJ (ex.: 12****78)."""
-    digitos = "".join(ch for ch in cnpj if ch.isdigit())
-    if len(digitos) < 4:
+    cnpj_limpo = limpar_ni(cnpj)
+    if len(cnpj_limpo) < 4:
         return "****"
-    return f"{digitos[:2]}{'*' * (len(digitos) - 4)}{digitos[-2:]}"
+    return f"{cnpj_limpo[:2]}{'*' * (len(cnpj_limpo) - 4)}{cnpj_limpo[-2:]}"
 
 
 def _mascarar_url(url: str) -> str:
     """Esconde o CNPJ das URLs de solicitação antes de exibi-las."""
     return re.sub(
-        r"(/v2/(?:debitos|creditos)/)(\d+)",
+        r"(/v2/(?:debitos|creditos)/)([0-9A-Za-z]+)",
         lambda m: f"{m.group(1)}{mascarar_cnpj(m.group(2))}",
         url,
     )
@@ -697,10 +699,10 @@ class ClienteApiCBS:
     def solicitar(self, cnpj_base: str, tipo: str = TIPO_PADRAO) -> EstadoTiquete:
         """Etapa 4.1: Solicita a geração assíncrona (POST /v2/{tipo}/{cnpj})."""
         obter_tipo_consulta(tipo)
-        cnpj_limpo = "".join(ch for ch in cnpj_base if ch.isdigit())
+        cnpj_limpo = limpar_ni(cnpj_base)
         if len(cnpj_limpo) != 8:
             raise ValueError(
-                f"CBS_CNPJ_BASE deve ter 8 dígitos numéricos (recebido: {len(cnpj_limpo)} dígito(s))."
+                f"CBS_CNPJ_BASE deve ter 8 caracteres, letras ou números (recebido: {len(cnpj_limpo)} caractere(s))."
             )
 
         # A documentação exige o corpo {"urlRetorno": ""} (string vazia quando não há webhook).
@@ -1180,7 +1182,8 @@ def main() -> None:
 
     raiz = localizar_raiz_projeto()
     cliente = ClienteApiCBS.from_env(raiz / ".env")
-    cnpj_base = os.getenv("CBS_CNPJ_BASE", "").strip()
+    # Maiúsculas como no tíquete salvo: senão "12abc345" não retomaria o tíquete e gastaria cota.
+    cnpj_base = os.getenv("CBS_CNPJ_BASE", "").strip().upper()
     pasta_debitos = _pasta_configurada(raiz, TIPOS_CONSULTA[TIPO_PADRAO])
 
     for tipo in tipos:

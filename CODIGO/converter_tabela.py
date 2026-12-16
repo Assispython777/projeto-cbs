@@ -18,7 +18,7 @@ import traceback
 from typing import Any, Callable
 
 from api_cbs import modo_depuracao
-from cbs_tabelas import chave_ordenacao_pa, descrever_documento, descrever_origem, resumir_tiquete
+from cbs_tabelas import chave_ordenacao_pa, codigo_para_celula, nome_documento, nome_origem, resumir_tiquete
 from ler_credito import (
     COLUNAS_CSV_CREDITOS,
     NOMES_CBS,
@@ -62,7 +62,8 @@ LARGURA_MINIMA = 8
 LARGURA_MAXIMA = 60
 
 NOTA_PENDENTES = (
-    "Nota: créditos pendentes (sem cbs.apurado ou sem saldoCredor, ou com valor que não é número) "
+    "Nota: créditos pendentes (sem cbs.apurado ou sem saldoCredor, com valor que não é número "
+    "ou com código de origem/documento desconhecido) "
     "ficam fora da soma, igual ao ler_credito.py."
 )
 NOTA_FORMULAS = "Valores calculados por fórmula a partir da aba Dados."
@@ -324,8 +325,10 @@ def linhas_dados_debitos(dados: DadosDebitos) -> list[list[Any]]:
             "ni": para_texto(arq.ni if arq else None),
             "niConsumidor": para_texto(arq.ni_consumidor if arq else None),
             "geradoEm": para_data(arq.gerado_em_texto if arq else None),
-            "origem": descrever_origem(debito.get("origem")),
-            "documento": descrever_documento(debito.get("documento")),
+            "origem": codigo_para_celula(debito.get("origem")),
+            "origem_nome": nome_origem(debito.get("origem")),
+            "documento": codigo_para_celula(debito.get("documento")),
+            "documento_nome": nome_documento(debito.get("documento")),
             "chave": para_texto(debito.get("chave")),
             "emissao": para_data(debito.get("emissao")),
             "registro": para_data(debito.get("registro")),
@@ -434,8 +437,10 @@ def linhas_dados_creditos(d: DadosCreditos) -> list[list[Any]]:
             "ni": para_texto(arq.ni),
             "niConsumidor": para_texto(arq.ni_consumidor),
             "geradoEm": para_data(arq.gerado_em_texto),
-            "origem": descrever_origem(c.bruto.get("origem")),
-            "documento": descrever_documento(c.bruto.get("documento")),
+            "origem": codigo_para_celula(c.bruto.get("origem")),
+            "origem_nome": nome_origem(c.bruto.get("origem")),
+            "documento": codigo_para_celula(c.bruto.get("documento")),
+            "documento_nome": nome_documento(c.bruto.get("documento")),
             "chave": para_texto(c.identificador[0]),
             "emissao": para_data(c.identificador[1]),
             "registro": para_data(c.bruto.get("registro")),

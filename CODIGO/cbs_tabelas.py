@@ -2,7 +2,7 @@
 Tabelas de códigos e formatação compartilhadas por ler_debito.py e ler_credito.py.
 
 Os nomes vêm da documentação da API de apuração da CBS (débitos). Os créditos usam
-os mesmos códigos de origem. Código fora das tabelas aparece como não documentado.
+os mesmos códigos de origem. Código fora das tabelas aparece como DESCONHECIDO.
 """
 from collections.abc import Iterable
 from decimal import Decimal
@@ -68,17 +68,52 @@ def codigo_inteiro(valor: Any) -> int | None:
     return None
 
 
-def descrever_codigo(valor: Any, tabela: dict[int, str]) -> str:
-    """Formata como "código - nome"; fora da tabela: "código N (não documentado)"."""
+def codigo_desconhecido(valor: Any, tabela: dict[int, str]) -> bool:
+    """True quando o código veio preenchido, mas não está na tabela. Ausente (None) não conta."""
+    return valor is not None and codigo_inteiro(valor) not in tabela
+
+
+def nome_codigo(valor: Any, tabela: dict[int, str]) -> str:
+    """Só o nome do código (91 -> "NFS-e"); fora da tabela: "DESCONHECIDO (codigo X)"."""
     if valor is None:
         return "ausente"
     codigo = codigo_inteiro(valor)
-    if codigo is None:
-        return f"código {valor!r} (não documentado)"
-    nome = tabela.get(codigo)
-    if nome:
-        return f"{codigo} - {nome}"
-    return f"código {codigo} (não documentado)"
+    if codigo_desconhecido(valor, tabela):
+        return f"DESCONHECIDO (codigo {valor if codigo is None else codigo})"
+    return tabela[codigo]
+
+
+def nome_origem(valor: Any) -> str:
+    return nome_codigo(valor, ORIGENS)
+
+
+def nome_documento(valor: Any) -> str:
+    return nome_codigo(valor, DOCUMENTOS)
+
+
+def codigo_para_celula(valor: Any) -> int | str | None:
+    """Só o código, para a coluna ao lado do nome: inteiro quando possível; senão, o texto que veio."""
+    if valor is None:
+        return None
+    codigo = codigo_inteiro(valor)
+    return str(valor) if codigo is None else codigo
+
+
+def listar_codigos_desconhecidos(registro: dict[str, Any]) -> list[tuple[str, str]]:
+    """Pares (tipo, motivo) para cada 'documento' ou 'origem' do registro que não está nas tabelas."""
+    achados: list[tuple[str, str]] = []
+    if codigo_desconhecido(registro.get("documento"), DOCUMENTOS):
+        achados.append(("documento_desconhecido", f"Campo 'documento': {nome_documento(registro['documento'])}."))
+    if codigo_desconhecido(registro.get("origem"), ORIGENS):
+        achados.append(("origem_desconhecida", f"Campo 'origem': {nome_origem(registro['origem'])}."))
+    return achados
+
+
+def descrever_codigo(valor: Any, tabela: dict[int, str]) -> str:
+    """Formata como "código - nome"; fora da tabela: "DESCONHECIDO (codigo X)"."""
+    if valor is None or codigo_desconhecido(valor, tabela):
+        return nome_codigo(valor, tabela)
+    return f"{codigo_inteiro(valor)} - {nome_codigo(valor, tabela)}"
 
 
 def descrever_origem(valor: Any) -> str:
@@ -118,6 +153,14 @@ def texto_ou_ausente(valor: Any) -> str:
     if isinstance(valor, str):
         return valor.strip() or "vazio"
     return str(valor)
+
+
+def limpar_ni(valor: str) -> str:
+    """
+    Deixa só letras (A-Z) e números do NI, em maiúsculas: "12.abc.345/0001-90" -> "12ABC345000190".
+    O CNPJ pode ter letras, por isso nunca filtrar só os dígitos.
+    """
+    return "".join(ch for ch in valor if ch.isascii() and ch.isalnum()).upper()
 
 
 def _mascarar_meio(texto: str, inicio: int, fim: int) -> str:
@@ -165,11 +208,11 @@ def exibir_identificador_ocorrencia(identificador: str) -> str:
 def mascarar_nis_no_texto(texto: str, nis: Iterable[str]) -> str:
     """
     Troca, num texto que vai para a tela, cada NI conhecido pela versão mascarada.
-    Só troca o número isolado: dentro de uma sequência maior de dígitos (por exemplo,
-    dentro da chave da nota) não mexe.
+    Só troca o NI isolado: dentro de uma sequência maior de letras e números (por
+    exemplo, dentro da chave da nota) não mexe.
     """
     for ni in sorted({n for n in nis if n and len(n) >= 5}, key=len, reverse=True):
-        padrao = rf"(?<!\d){re.escape(ni)}(?!\d)"
+        padrao = rf"(?<![0-9A-Za-z]){re.escape(ni)}(?![0-9A-Za-z])"
         texto = re.sub(padrao, mascarar_identificador(ni), texto)
     return texto
 
